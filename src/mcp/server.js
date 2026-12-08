@@ -1122,18 +1122,26 @@ function createMcpServer({ config, gateway, jobs, files, store, logger }) {
         const windows = /windows/i.test(String(agent?.os || ''));
         const chosenShell = shell || (windows ? 'powershell' : 'bash');
         const ext = windows ? (chosenShell === 'cmd' ? '.bat' : '.ps1') : '.sh';
-        const tmpDir = windows ? 'C:\\Windows\\Temp' : '/tmp';
-        remotePath = `${tmpDir}/ops-script-${randomToken(6).replace(/[^a-zA-Z0-9]/g, '')}${ext}`;
+        const baseName = `ops-script-${randomToken(6).replace(/[^a-zA-Z0-9]/g, '')}${ext}`;
+        remotePath = windows ? `C:\\Windows\\Temp\\${baseName}` : `/tmp/${baseName}`;
 
-        await files.writeFile(id, {
-          path: remotePath,
-          content: script,
-          encoding: windows ? 'utf-8-bom' : 'utf-8',
-          createDirs: true,
-        });
+        // 中文脚本在 PS 5.1 下必须带 BOM，否则按 ANSI 读会乱码。
+        // 老版本 agent（<0.1.25）不认识 utf-8-bom，回退到 utf-8 保证能跑起来。
+        let encoding = windows ? 'utf-8-bom' : 'utf-8';
+        try {
+          await files.writeFile(id, { path: remotePath, content: script, encoding, createDirs: true });
+        } catch (error) {
+          if (!/unsupported encoding/i.test(error.message || '')) throw error;
+          encoding = 'utf-8';
+          await files.writeFile(id, { path: remotePath, content: script, encoding, createDirs: true });
+          logger?.warn(`agent ${agent?.version || '?'} 不支持 utf-8-bom，已回退 utf-8：${remotePath}`);
+        }
 
+        // 不能给 -File 路径加引号：经 cmd /c 转发时 Go 会再套一层引号，
+        // PowerShell 收到 \"-File\"\"C:\...\"\"\" 就报“路径中具有非法字符”。
+        // 临时文件名是我们自己生成的，不含空格，直接给裸路径即可。
         const command = windows
-          ? `powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "${remotePath}"`
+          ? `powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File ${remotePath}`
           : `${chosenShell} '${remotePath}'`;
 
         const job = await jobs.startJob(id, {

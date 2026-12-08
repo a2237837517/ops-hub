@@ -153,17 +153,48 @@ powershell -Command "netstat -ano | findstr :19002"
 
 | hub 限制 | 默认 | 超了会怎样 |
 |---|---|---|
-| 每客户端并发 job | 4 | `startJob` 抛「并发任务已达上限」，面板可改 -1 |
+| 每客户端并发 job | **-1（不限制）** | 面板可设正数；设了 `startJob` 会抛「并发任务已达上限」 |
 | 单 job 输出 | 50MB | 标记 `truncated` |
 | 单次读取 | 256KB | 需要 `offset` 分页 |
 | `command` 长度 | 20000 | 直接拒（不可调） |
 | job 超时 | 24h | agent 杀进程树，面板可改 -1 |
 | 上传单文件 | 2GB | 拒传，面板可改 -1 |
 
+**并发默认不限是有前提的**：`ops_exec_batch` / 多机并行依赖它。改成有限值时，
+批量工具会成批失败（不是排队等待），改之前先确认调用方并发度。
+
 **改客户端限制要动两层**：`config.json` 改了还得重启 `OpsHubAgent` 服务才生效，
 只改文件不重启等于没改。安装包模板 `agent/config.example.json` 已是 `-1`，新装机器不用手动改。
 
 轮询间隔 1 秒足够，别空转。
+
+---
+
+## 7.1 批量与原子工具（0.1.76 / agent 0.1.25 起）
+
+**能用工具就不要拼多步**，这是这批客户端上最大的效率来源（杭州一台 4.5 小时 304 条命令，
+可压到 60~80 条）。
+
+| 工具 | 替代什么 | 硬约束 |
+|---|---|---|
+| `ops_exec_batch` | 逐条 exec + 轮询 | 单次最多 50 条，`concurrency` 上限 16；每条输出默认只回 8KB |
+| `ops_run_script` | write_file → exec → read → delete | 脚本 <= 4MB（`file.write` 上限）；默认执行后删临时文件 |
+| `ops_wait` | `Start-Sleep 80` 硬等 | 最长 600s；`type=port` 依赖 `Get-NetTCPConnection`（Win8/2012+） |
+| `ops_fetch_url` | 下载到 hub 再 upload 上去 | **需要 agent >= 0.1.25**，老 agent 报 `unknown rpc method: file.fetch` |
+| `ops_client_info include=caps` | 反复试错 PS 版本/cmdlet | **需要 agent >= 0.1.25**，老 agent 返回空 caps |
+
+**输出模式**：`outputMode` 三选一——`head-tail`（默认，头尾各留）、`tail`（只看结尾，
+排错首选）、`head`。别再用默认模式硬啃 38MB 日志的开头。
+
+**`ops_run_script` 路径不能加引号**：`powershell -File <path>` 经 `cmd /c` 转发时
+Go 会再套一层引号，PowerShell 收到 `-File""C:\..""` 直接报「路径中具有非法字符」。
+临时文件名是自生成的、无空格，裸路径即可。
+
+**中文脚本必须写 BOM**：PS 5.1 按 ANSI 读无 BOM 文件，中文会乱码。hub 侧对老 agent
+会自动回退 `utf-8`（能跑但可能乱码），所以**要正确处理中文就先把 agent 升到 0.1.25**。
+
+**`env` 参数**：`ops_exec` 支持每次传 `env`，但没有跨命令持久化——不要假设下一条命令
+还记得上一条的 `cd` 或环境变量，`cwd` / `env` 每条都要传。
 
 ---
 
@@ -174,6 +205,43 @@ powershell -Command "netstat -ano | findstr :19002"
   hub 的 `tunnel.allowedCidrs` 只是前置条件，两者都要满足。
 - 这批学校机器都在运营商/教育网大 NAT 后：无公网 IPv4，**也无公网 IPv6**
   （网卡启用了 IPv6，但无地址、无默认路由）。P2P 打洞实测全失败，别再投入。
+
+### 8.1 `0xC0000142`：agent 在线但任何命令都失败
+
+**现象**：客户端 `status=online`，`ops_exec` 立刻返回 `exitCode=3221225794`
+（即 `0xC0000142`），输出为空；连 `hostname`、`echo` 都失败。
+文件和读写接口正常，只有起子进程的接口全废。
+
+**原因**：agent 以服务身份运行在 Session 0，该会话的 desktop heap / 窗口站被耗尽
+（常见于长期不重启、或有程序在服务会话里反复创建窗口）。**不是** 360 或杀软拦截，
+也不是 hub 的问题——升级、重连都正常，只是 `CreateProcess` 失败。
+
+**处置**：远程修不好。需要现场**重启该机器**，或调大
+`HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\SubSystems\Windows` 里的
+`SharedSection` 第三段。重启前先确认这台机器上没有正在跑的任务。
+
+**识别方法**（升级前后都要查，别误判成升级失败）：
+```bash
+# 单跑一条 echo，exitCode 是 3221225794 就是它
+```
+已知机器：`皖西经济技术学校`（Server02）。
+
+### 8.2 客户端安全软件实测（2026-12 全量扫描）
+
+| 客户端 | 安全软件 | 影响 |
+|---|---|---|
+| 山东外事大学 | **360 安全卫士**（`ZhuDongFangYu` 主动防御 + `360tray`） | 可能拦 agent 子进程/文件操作 |
+| 杭州职业技术大学 | **360 安全卫士 13.0 + 火绒**（`HipsDaemon`），两套主防并存 | 风险最高，双主防 |
+| 广州市工贸职业学院 | 360 浏览器/画报（无主防），Defender 实时防护开 | 影响小 |
+| 盐城科技职业学院 | **火绒**（`HipsDaemon`）+ Defender 实时开 | 影响小 |
+| zhy | 联想电脑管家（火绒引擎）开，Defender 关 | 影响小 |
+| 青海柴达木 | 仅 360 压缩，Defender 实时开 | 无影响 |
+| 重庆化工-有科云 / 西工大 | 无第三方 AV，Defender 实时防护**关** | 无影响 |
+| 冶金职业 | 安全中心不可用、Defender 未安装 | 无防护 |
+
+**排查口径**：先看 `agent.log` 有没有 `agent 退出` / 重连记录；多台同时断线是 hub 侧
+（nginx/容器重启），单台反复断才是本地网络或安全软件。**不要看到 360 就往杀软上归因**，
+先用 `0xC0000142` 和日志区分。
 
 ---
 
