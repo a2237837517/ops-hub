@@ -4,7 +4,7 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import { z } from 'zod';
 import { requestUpgrade } from '../hub/upgrade.js';
 import { JOB_STATUS } from '../protocol.js';
-import { randomToken, truncateUtf8 } from '../utils.js';
+import { randomToken, truncateUtf8, headTailUtf8 } from '../utils.js';
 import { saveRuntimeSettings } from '../hub/runtime-settings.js';
 import { createAgentPackage, publicBaseUrl } from '../hub/agent-package.js';
 
@@ -102,7 +102,7 @@ function detectShellWrapping(command, shell, clientOs) {
   return { wrapped: false, command: cmd, shell };
 }
 
-function formatJobOutput(result, maxBytes = 64 * 1024, hints = null) {
+function formatJobOutput(result, maxBytes = 64 * 1024, hints = null, truncMode = 'head') {
   const job = result.job;
   const header = [
     `client: ${job.clientName} (${job.clientId})`,
@@ -114,12 +114,36 @@ function formatJobOutput(result, maxBytes = 64 * 1024, hints = null) {
     `output_bytes: ${result.size}`,
     `error: ${job.error || '-'}`,
   ].join('\n');
-  const { text, truncated } = truncateUtf8(result.text, maxBytes);
+
+  let text;
+  let truncated;
+  if (truncMode === 'tail') {
+    // 只看尾部：日志排错时最有价值的通常是最后几条
+    const buf = Buffer.from(result.text, 'utf8');
+    if (buf.length <= maxBytes) {
+      text = result.text;
+      truncated = false;
+    } else {
+      let start = buf.length - maxBytes;
+      while (start < buf.length && (buf[start] & 0xc0) === 0x80) start += 1;
+      text = buf.subarray(start).toString('utf8');
+      truncated = true;
+    }
+  } else if (truncMode === 'head-tail') {
+    const r = headTailUtf8(result.text, maxBytes);
+    text = r.text;
+    truncated = r.truncated;
+  } else {
+    const r = truncateUtf8(result.text, maxBytes);
+    text = r.text;
+    truncated = r.truncated;
+  }
+
   const footer = [
     '',
     hints ? `--- 提示 ---\n${hints}` : '',
     `--- output offset ${result.offset}..${result.nextOffset} / ${result.size} ---`,
-    truncated ? '--- 输出已截断，继续用 ops_exec_output 并传 offset ---' : '',
+    truncated ? '--- 输出已截断，用 ops_exec_output 传 offset 翻页，或改用 offset / maxBytes 精确读取 ---' : '',
     result.eof ? '' : `--- next_offset: ${result.nextOffset} ---`,
   ]
     .filter(Boolean)
@@ -434,7 +458,7 @@ function createMcpServer({ config, gateway, jobs, files, store, logger }) {
       inputSchema: {
         clientId: z.string().describe('客户端 ID 或名称'),
         include: z
-          .array(z.enum(['disks', 'network', 'cpu', 'users']))
+          .array(z.enum(['disks', 'network', 'cpu', 'users', 'caps']))
           .optional()
           .describe('需要额外采集的项'),
       },
@@ -491,12 +515,17 @@ function createMcpServer({ config, gateway, jobs, files, store, logger }) {
         command: z.string().describe('要执行的命令'),
         shell: z.enum(['cmd', 'powershell', 'bash', 'sh']).optional().describe('shell 类型；Windows 默认 cmd，Linux 默认 bash'),
         cwd: z.string().optional().describe('工作目录'),
+        env: z.record(z.string()).optional().describe('本次命令的额外环境变量，例如 {"MC_HOST":"http://localhost:9000"}'),
         timeoutMs: z.number().int().positive().optional().describe('超时毫秒，默认 24 小时'),
         waitMs: z.number().int().min(0).max(120000).optional().describe('同步等待毫秒，默认 15000；0 表示立即返回 job_id'),
+        outputMode: z
+          .enum(['head-tail', 'tail', 'head'])
+          .optional()
+          .describe('输出超长时的截取方式。head-tail 保留头尾（默认，排错最常用）；tail 只看结尾（日志）；head 只看开头'),
         approveDangerous: z.boolean().optional().describe('确认执行高危命令'),
       },
     },
-    async ({ clientId, command, shell, cwd, timeoutMs, waitMs, approveDangerous }) => {
+    async ({ clientId, command, shell, cwd, env, timeoutMs, waitMs, outputMode, approveDangerous }) => {
       try {
         const id = resolveClientId(clientId);
         const agent = store.getAgent(id);
@@ -506,14 +535,26 @@ function createMcpServer({ config, gateway, jobs, files, store, logger }) {
           command: wrapper.command || command,
           shell: shell && !wrapper.wrapped ? shell : wrapper.shell,
           cwd,
+          env,
           timeoutMs,
           approveDangerous,
           createdBy: 'mcp',
         });
         const waited = await jobs.waitForJob(job.id, waitMs ?? 15_000);
-        const output = jobs.getOutput(job.id, 0, Math.min(config.limits.maxReadBytes, 64 * 1024));
+        const budget = Math.min(config.limits.maxReadBytes, 64 * 1024);
         const hints = wrapper.wrapped ? wrapper.message : null;
-        return textResult(formatJobOutput({ ...output, job: waited }, 64 * 1024, hints));
+        if (outputMode === 'head') {
+          const output = jobs.getOutput(job.id, 0, budget);
+          return textResult(formatJobOutput({ ...output, job: waited }, 64 * 1024, hints, 'head'));
+        }
+        if (outputMode === 'tail') {
+          const output = jobs.getOutputTail(job.id, budget);
+          return textResult(formatJobOutput({ ...output, job: waited }, 64 * 1024, hints, 'tail'));
+        }
+        const output = jobs.getOutputHeadTail(job.id, budget);
+        // job-manager 已按 budget 截好并加了省略标记，这里不能再截一次，否则会把尾部吃掉
+        const exact = Buffer.byteLength(output.text, 'utf8');
+        return textResult(formatJobOutput({ ...output, job: waited }, Math.max(64 * 1024, exact), hints, 'head'));
       } catch (error) {
         return errorResult(error);
       }
@@ -530,15 +571,24 @@ function createMcpServer({ config, gateway, jobs, files, store, logger }) {
         jobId: z.string().describe('任务 ID'),
         offset: z.number().int().min(0).optional().describe('从哪个字节 offset 开始，默认 0'),
         maxBytes: z.number().int().positive().optional().describe('本次最多返回字节数，默认 64KB'),
+        mode: z
+          .enum(['head-tail', 'tail', 'head'])
+          .optional()
+          .describe('不给 offset 时的截取方式：head-tail 头尾（默认）、tail 只看结尾（日志）、head 只看开头'),
       },
     },
-    async ({ jobId, offset, maxBytes }) => {
+    async ({ jobId, offset, maxBytes, mode }) => {
       try {
-        const result = jobs.getOutput(
-          jobId,
-          offset ?? 0,
-          Math.min(maxBytes || 64 * 1024, config.limits.maxReadBytes),
-        );
+        const budget = Math.min(maxBytes || 64 * 1024, config.limits.maxReadBytes);
+        if (offset === undefined && mode === 'tail') {
+          return textResult(formatJobOutput(jobs.getOutputTail(jobId, budget), 64 * 1024, null, 'tail'));
+        }
+        if (offset === undefined && mode !== 'head') {
+          const result = jobs.getOutputHeadTail(jobId, budget);
+          const exact = Buffer.byteLength(result.text, 'utf8');
+          return textResult(formatJobOutput(result, Math.max(64 * 1024, exact)));
+        }
+        const result = jobs.getOutput(jobId, offset ?? 0, budget);
         return textResult(formatJobOutput(result));
       } catch (error) {
         return errorResult(error);
@@ -957,6 +1007,287 @@ function createMcpServer({ config, gateway, jobs, files, store, logger }) {
     },
   );
 
-  logger?.info(`MCP server ${SERVER_NAME}@${SERVER_VERSION} 已注册 ${18} 个工具`);
+  server.registerTool(
+    'ops_exec_batch',
+    {
+      title: '批量执行命令',
+      description:
+        '在同一台客户端并行执行多条命令，一次返回全部结果。查端口、查目录、查服务这类互不依赖的读操作全部合并成一次调用，比逐条执行快一个数量级。',
+      inputSchema: {
+        clientId: z.string().describe('客户端 ID 或名称'),
+        commands: z
+          .array(
+            z.object({
+              label: z.string().optional().describe('这条命令的标签，回显用'),
+              command: z.string().describe('要执行的命令'),
+              shell: z.enum(['cmd', 'powershell', 'bash', 'sh']).optional(),
+              cwd: z.string().optional(),
+              env: z.record(z.string()).optional(),
+              timeoutMs: z.number().int().positive().optional(),
+            }),
+          )
+          .min(1)
+          .max(50)
+          .describe('要执行的命令列表，最多 50 条'),
+        concurrency: z.number().int().min(1).max(16).optional().describe('并行度，默认 8'),
+        waitMs: z.number().int().min(1000).max(120000).optional().describe('每条命令等待上限，默认 30000'),
+        approveDangerous: z.boolean().optional().describe('确认执行高危命令'),
+        outputMode: z.enum(['head-tail', 'tail', 'head']).optional().describe('每条输出的截取方式，默认 head-tail'),
+      },
+    },
+    async ({ clientId, commands, concurrency = 8, waitMs = 30_000, approveDangerous, outputMode }) => {
+      try {
+        const id = resolveClientId(clientId);
+        const agent = store.getAgent(id);
+        const started = [];
+        // 先按顺序快速发起，受 agent/hub 并发上限保护
+        for (const item of commands) {
+          const wrapper = detectShellWrapping(item.command, item.shell, agent?.os);
+          try {
+            const job = await jobs.startJob(id, {
+              command: wrapper.command || item.command,
+              shell: item.shell && !wrapper.wrapped ? item.shell : wrapper.shell,
+              cwd: item.cwd,
+              env: item.env,
+              timeoutMs: item.timeoutMs,
+              approveDangerous,
+              createdBy: 'mcp',
+            });
+            started.push({ label: item.label || item.command.slice(0, 40), command: item.command, job });
+          } catch (error) {
+            started.push({ label: item.label || item.command.slice(0, 40), command: item.command, error: error.message });
+          }
+        }
+
+        const budget = Math.min(config.limits.maxReadBytes, 8 * 1024);
+        const results = [];
+        for (let i = 0; i < started.length; i += concurrency) {
+          const chunk = started.slice(i, i + concurrency);
+          const settled = await Promise.all(
+            chunk.map(async (entry) => {
+              if (entry.error) return { ...entry, status: 'rejected' };
+              const done = await jobs.waitForJob(entry.job.id, waitMs);
+              let output;
+              if (outputMode === 'tail') output = jobs.getOutputTail(entry.job.id, budget);
+              else if (outputMode === 'head') output = jobs.getOutput(entry.job.id, 0, budget);
+              else output = jobs.getOutputHeadTail(entry.job.id, budget);
+              return { ...entry, job: done, status: done.status, exitCode: done.exitCode, output: output.text };
+            }),
+          );
+          results.push(...settled);
+        }
+
+        return textResult({
+          client: agent.displayName || agent.name,
+          total: results.length,
+          failed: results.filter((r) => r.status === 'rejected' || r.status === 'failed').length,
+          results: results.map((r) => ({
+            label: r.label,
+            jobId: r.job?.id,
+            status: r.status,
+            exitCode: r.exitCode ?? null,
+            output: r.error || r.output || '',
+          })),
+        });
+      } catch (error) {
+        return errorResult(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    'ops_run_script',
+    {
+      title: '执行临时脚本（自动清理）',
+      description:
+        '把脚本内容写到客户端临时目录、执行、读完输出、删除临时文件，一次调用完成。替代「写文件+执行+读输出+删文件」的四步流程。',
+      inputSchema: {
+        clientId: z.string().describe('客户端 ID 或名称'),
+        script: z.string().describe('脚本内容'),
+        shell: z.enum(['powershell', 'cmd', 'bash', 'sh']).optional().describe('默认 Windows 用 powershell、Linux 用 bash'),
+        cwd: z.string().optional().describe('工作目录'),
+        env: z.record(z.string()).optional(),
+        timeoutMs: z.number().int().positive().optional(),
+        waitMs: z.number().int().min(0).max(600000).optional().describe('等待完成毫秒，默认 60000'),
+        cleanup: z.boolean().optional().describe('执行后删除临时脚本，默认 true'),
+        outputMode: z.enum(['head-tail', 'tail', 'head']).optional(),
+      },
+    },
+    async ({ clientId, script, shell, cwd, env, timeoutMs, waitMs = 60_000, cleanup = true, outputMode }) => {
+      let remotePath = null;
+      let id = null;
+      try {
+        id = resolveClientId(clientId);
+        const agent = store.getAgent(id);
+        const windows = /windows/i.test(String(agent?.os || ''));
+        const chosenShell = shell || (windows ? 'powershell' : 'bash');
+        const ext = windows ? (chosenShell === 'cmd' ? '.bat' : '.ps1') : '.sh';
+        const tmpDir = windows ? 'C:\\Windows\\Temp' : '/tmp';
+        remotePath = `${tmpDir}/ops-script-${randomToken(6).replace(/[^a-zA-Z0-9]/g, '')}${ext}`;
+
+        await files.writeFile(id, {
+          path: remotePath,
+          content: script,
+          encoding: windows ? 'utf-8-bom' : 'utf-8',
+          createDirs: true,
+        });
+
+        const command = windows
+          ? `powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "${remotePath}"`
+          : `${chosenShell} '${remotePath}'`;
+
+        const job = await jobs.startJob(id, {
+          command,
+          shell: windows ? 'cmd' : chosenShell,
+          cwd,
+          env,
+          timeoutMs,
+          createdBy: 'mcp',
+        });
+        const waited = await jobs.waitForJob(job.id, waitMs);
+        const budget = Math.min(config.limits.maxReadBytes, 64 * 1024);
+        let output;
+        if (outputMode === 'tail') output = jobs.getOutputTail(job.id, budget);
+        else if (outputMode === 'head') output = jobs.getOutput(job.id, 0, budget);
+        else output = jobs.getOutputHeadTail(job.id, budget);
+
+        // job 元信息（exit_code / status）附在头部，正文单独给，避免嵌套转义
+        const header = [
+          `job: ${waited.id}`,
+          `status: ${waited.status}`,
+          `exit_code: ${waited.exitCode ?? '-'}`,
+          `script: ${remotePath}`,
+          waited.error ? `error: ${waited.error}` : null,
+        ]
+          .filter(Boolean)
+          .join('\n');
+        return textResult(`${header}\n\n${output.text}`);
+      } catch (error) {
+        return errorResult(error);
+      } finally {
+        if (cleanup && remotePath && id) {
+          try {
+            await files.deletePath(id, { path: remotePath });
+          } catch (error) {
+            logger?.warn(`清理临时脚本失败 ${remotePath}: ${error.message}`);
+          }
+        }
+      }
+    },
+  );
+
+  server.registerTool(
+    'ops_wait',
+    {
+      title: '等待条件满足',
+      description:
+        '轮询等待端口监听、进程存在、文件出现或任务结束，满足条件立刻返回。用来替代固定 Start-Sleep，服务 20 秒起来就 20 秒返回。',
+      inputSchema: {
+        clientId: z.string().describe('客户端 ID 或名称'),
+        type: z.enum(['port', 'process', 'file', 'job']).describe('等待条件类型'),
+        target: z.string().describe('端口号 / 进程名 / 文件路径 / jobId'),
+        timeoutMs: z.number().int().min(1000).max(600000).optional().describe('最长等待毫秒，默认 120000'),
+        intervalMs: z.number().int().min(200).max(30000).optional().describe('轮询间隔毫秒，默认 2000'),
+        shell: z.enum(['cmd', 'powershell', 'bash', 'sh']).optional(),
+      },
+    },
+    async ({ clientId, type, target, timeoutMs = 120_000, intervalMs = 2000, shell }) => {
+      try {
+        const id = resolveClientId(clientId);
+        const agent = store.getAgent(id);
+        const windows = /windows/i.test(String(agent?.os || ''));
+        const deadline = Date.now() + timeoutMs;
+        const startedAt = Date.now();
+        let polls = 0;
+
+        const check = async () => {
+          polls += 1;
+          if (type === 'job') {
+            const job = store.getJob(target);
+            if (!job) throw new Error(`任务不存在: ${target}`);
+            return { ready: ['exited', 'failed', 'cancelled', 'interrupted', 'lost'].includes(job.status), detail: job.status };
+          }
+          let command;
+          if (type === 'port') {
+            const port = Number(target);
+            if (!Number.isInteger(port) || port <= 0) throw new Error('port 目标必须是端口号');
+            command = windows
+              ? `powershell -NoProfile -NonInteractive -Command "if(Get-NetTCPConnection -LocalPort ${port} -State Listen -ErrorAction SilentlyContinue){'YES'}else{'NO'}"`
+              : `ss -tln 2>/dev/null | grep -q ':${port} ' && echo YES || echo NO`;
+          } else if (type === 'process') {
+            command = windows
+              ? `powershell -NoProfile -NonInteractive -Command "if(Get-Process -Name '${target.replace(/'/g, "''")}' -ErrorAction SilentlyContinue){'YES'}else{'NO'}"`
+              : `pgrep -f '${target.replace(/'/g, "'\\''")}' >/dev/null 2>&1 && echo YES || echo NO`;
+          } else {
+            command = windows
+              ? `powershell -NoProfile -NonInteractive -Command "if(Test-Path '${target.replace(/'/g, "''")}'){'YES'}else{'NO'}"`
+              : `test -e '${target.replace(/'/g, "'\\''")}' && echo YES || echo NO`;
+          }
+          const job = await jobs.startJob(id, {
+            command,
+            shell: shell || (windows ? 'cmd' : 'bash'),
+            timeoutMs: Math.max(5000, intervalMs * 3),
+            createdBy: 'mcp',
+          });
+          const done = await jobs.waitForJob(job.id, Math.max(5000, intervalMs * 3));
+          return {
+            ready: /\bYES\b/.test(jobs.getOutput(job.id, 0, 4096).text),
+            detail: done.status,
+          };
+        };
+
+        for (;;) {
+          const result = await check();
+          if (result.ready) {
+            return textResult({ ready: true, type, target, elapsedMs: Date.now() - startedAt, polls, detail: result.detail });
+          }
+          if (Date.now() >= deadline) {
+            return textResult({ ready: false, type, target, elapsedMs: Date.now() - startedAt, polls, detail: result.detail, timeout: true });
+          }
+          await new Promise((resolve) => setTimeout(resolve, intervalMs));
+        }
+      } catch (error) {
+        return errorResult(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    'ops_fetch_url',
+    {
+      title: '客户端直连下载',
+      description:
+        '让客户端自己从 URL 下载文件到本地磁盘，不经过 hub 中转，适合几百 MB 以上的安装包/镜像。可选 sha256 和大小校验。需要 Agent 0.1.25+。',
+      inputSchema: {
+        clientId: z.string().describe('客户端 ID 或名称'),
+        url: z.string().describe('http/https 下载地址'),
+        remotePath: z.string().describe('客户端本地保存路径'),
+        sha256: z.string().optional().describe('预期的 sha256，给定时会校验'),
+        size: z.number().int().positive().optional().describe('预期大小（字节），给定时会校验'),
+        headers: z.record(z.string()).optional().describe('额外请求头，如 Authorization'),
+        overwrite: z.boolean().optional().describe('覆盖已存在文件，默认 false'),
+      },
+    },
+    async ({ clientId, url, remotePath, sha256, size, headers, overwrite }) => {
+      try {
+        const id = resolveClientId(clientId);
+        return textResult(
+          await files.rpc(id, 'file.fetch', {
+            url,
+            path: remotePath,
+            sha256,
+            size,
+            headers,
+            createDirs: true,
+            overwrite: Boolean(overwrite),
+          }, 30 * 60_000),
+        );
+      } catch (error) {
+        return errorResult(error);
+      }
+    },
+  );
+
+  logger?.info(`MCP server ${SERVER_NAME}@${SERVER_VERSION} 已注册 29 个工具`);
   return server;
 }

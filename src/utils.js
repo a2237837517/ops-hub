@@ -82,6 +82,37 @@ export function truncateUtf8(text, maxBytes) {
   return { text: buf.subarray(0, end).toString('utf8'), truncated: true };
 }
 
+// 超出上限时保留头尾，中间省略。
+// 排错时有效信息大多在尾部（日志最后的报错），只留开头等于没看到。
+export function headTailUtf8(text, maxBytes, { headRatio = 0.25 } = {}) {
+  const str = String(text ?? '');
+  const buf = Buffer.from(str, 'utf8');
+  if (buf.length <= maxBytes) return { text: str, truncated: false, omittedBytes: 0 };
+
+  const headBudget = Math.floor(maxBytes * headRatio);
+  const tailBudget = Math.max(0, maxBytes - headBudget);
+
+  let headEnd = headBudget;
+  while (headEnd > 0 && (buf[headEnd] & 0xc0) === 0x80) headEnd -= 1;
+
+  let tailStart = buf.length - tailBudget;
+  while (tailStart < buf.length && (buf[tailStart] & 0xc0) === 0x80) tailStart += 1;
+
+  const omittedBytes = tailStart - headEnd;
+  const omittedLines = (buf.subarray(headEnd, tailStart).toString('utf8').match(/\n/g) || []).length;
+  const marker =
+    `\n\n... [中间省略 ${omittedLines} 行 / ${omittedBytes} 字节；完整内容在 hub 上，用 offset 分页读取] ...\n\n`;
+
+  return {
+    text: buf.subarray(0, headEnd).toString('utf8') + marker + buf.subarray(tailStart).toString('utf8'),
+    truncated: true,
+    omittedBytes,
+    omittedLines,
+    headEnd,
+    tailStart,
+  };
+}
+
 export class Logger {
   constructor({ level = 'info', file = null, maxBytes = 10 * 1024 * 1024, maxBackups = 9 } = {}) {
     this.level = level;

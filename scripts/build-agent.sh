@@ -3,7 +3,7 @@ set -euo pipefail
 
 cd "$(dirname "$0")/../agent"
 
-GO_BIN="${GO_BIN:-/usr/local/go1.20/bin/go}"
+GO_BIN="${GO_BIN:-/usr/local/go/bin/go}"
 if ! command -v "$GO_BIN" >/dev/null 2>&1; then
   GO_BIN="go"
 fi

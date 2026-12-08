@@ -141,3 +141,5 @@ rm -f "$0"
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	return cmd.Start()
 }
+
+func osGeteuid() int { return os.Geteuid() }

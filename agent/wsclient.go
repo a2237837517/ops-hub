@@ -456,6 +456,13 @@ func (a *Agent) dispatchRPC(method string, raw json.RawMessage) (any, error) {
 		}
 		return fileDelete(a.cfg, params)
 
+	case "file.fetch":
+		var params FileFetchParams
+		if err := json.Unmarshal(raw, &params); err != nil {
+			return nil, err
+		}
+		return fileFetch(a.cfg, params)
+
 	default:
 		return nil, fmt.Errorf("unknown rpc method: %s", method)
 	}

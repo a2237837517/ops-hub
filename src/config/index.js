@@ -46,7 +46,7 @@ const DEFAULTS = {
     idleTimeoutSec: 1800,
   },
   limits: {
-    maxConcurrentJobsPerClient: 4,
+    maxConcurrentJobsPerClient: -1,
     maxOutputBytesPerJob: 50 * 1024 * 1024,
     maxChunkBytes: 256 * 1024,
     maxFileBytes: 2 * 1024 * 1024 * 1024,

@@ -371,6 +371,101 @@ export class JobManager {
     }
   }
 
+  // 头尾模式：超长输出一次看全「开头 + 结尾」。
+  // nextOffset 仍指向结尾，续读时从这里往后取，不会和老式分页冲突。
+  getOutputHeadTail(jobId, maxBytes = 64 * 1024, headRatio = 0.25) {
+    const job = this.store.getJob(jobId);
+    if (!job) throw new Error(`任务不存在: ${jobId}`);
+    const size = safeStatSize(job.outputPath);
+    if (size === 0) {
+      return {
+        job,
+        text: '',
+        offset: 0,
+        nextOffset: 0,
+        size: 0,
+        eof: true,
+        truncated: false,
+        omittedBytes: 0,
+      };
+    }
+    const headLen = Math.max(0, Math.min(Math.floor(maxBytes * headRatio), size));
+    const tailLen = Math.max(0, Math.min(maxBytes - headLen, size - headLen));
+    const fd = fs.openSync(job.outputPath, 'r');
+    try {
+      const headBuf = Buffer.alloc(headLen);
+      const headRead = headLen ? fs.readSync(fd, headBuf, 0, headLen, 0) : 0;
+      const tailBuf = Buffer.alloc(tailLen);
+      const tailRead = tailLen ? fs.readSync(fd, tailBuf, 0, tailLen, size - tailLen) : 0;
+
+      // 两端都不要切断 UTF-8 多字节字符
+      let headEnd = headRead;
+      if (headRead < size) {
+        while (headEnd > 0 && (headBuf[headEnd] & 0xc0) === 0x80) headEnd -= 1;
+      }
+      let tailStart = 0;
+      if (size - tailRead > 0) {
+        while (tailStart < tailRead && (tailBuf[tailStart] & 0xc0) === 0x80) tailStart += 1;
+      }
+
+      const omittedBytes = Math.max(0, size - headEnd - (tailRead - tailStart));
+      let text = headBuf.subarray(0, headEnd).toString('utf8');
+      if (omittedBytes > 0) {
+        const middle = Buffer.alloc(Math.min(omittedBytes, 64 * 1024));
+        const midRead = fs.readSync(fd, middle, 0, middle.length, headEnd);
+        const omittedLines = (middle.subarray(0, midRead).toString('utf8').match(/\n/g) || []).length;
+        text += `\n\n... [中间省略约 ${omittedLines} 行 / ${omittedBytes} 字节；完整内容在 hub 上，可用 offset 分页读取] ...\n\n`;
+      }
+      text += tailBuf.subarray(tailStart, tailRead).toString('utf8');
+      return {
+        job,
+        text,
+        offset: 0,
+        nextOffset: size,
+        size,
+        eof: true,
+        truncated: omittedBytes > 0,
+        omittedBytes,
+      };
+    } finally {
+      fs.closeSync(fd);
+    }
+  }
+
+  // 只取结尾 maxBytes：日志排错通常只关心最后几条。
+  getOutputTail(jobId, maxBytes = 64 * 1024) {
+    const job = this.store.getJob(jobId);
+    if (!job) throw new Error(`任务不存在: ${jobId}`);
+    const size = safeStatSize(job.outputPath);
+    if (size === 0) {
+      return { job, text: '', offset: 0, nextOffset: 0, size: 0, eof: true, truncated: false };
+    }
+    const len = Math.max(0, Math.min(maxBytes, size));
+    const start = size - len;
+    const fd = fs.openSync(job.outputPath, 'r');
+    try {
+      const buf = Buffer.alloc(len);
+      const read = fs.readSync(fd, buf, 0, len, start);
+      let begin = 0;
+      if (start > 0) {
+        // 从中间开始，跳过残破的多字节字符
+        while (begin < read && (buf[begin] & 0xc0) === 0x80) begin += 1;
+      }
+      const text = buf.subarray(begin, read).toString('utf8');
+      return {
+        job,
+        text,
+        offset: start + begin,
+        nextOffset: size,
+        size,
+        eof: true,
+        truncated: start > 0,
+      };
+    } finally {
+      fs.closeSync(fd);
+    }
+  }
+
   listJobs(options) {
     return this.store.listJobs(options);
   }
