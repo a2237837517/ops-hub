@@ -429,6 +429,39 @@ function createMcpServer({ config, gateway, jobs, files, store, logger }) {
   );
 
   server.registerTool(
+    'ops_exec_health',
+    {
+      title: '检测客户端能否执行命令',
+      description:
+        '探测客户端是否能创建子进程。Windows 服务会话资源耗尽时会出现 0xC0000142：agent 在线、文件读写正常，但任何命令都失败。检测本身不依赖子进程。',
+      inputSchema: {
+        clientId: z.string().describe('客户端 ID 或名称'),
+        attemptFix: z
+          .boolean()
+          .optional()
+          .describe('检测失败时自动尝试修复（调大 SharedSection，需重启机器才彻底生效）'),
+      },
+    },
+    async ({ clientId, attemptFix }) => {
+      try {
+        const id = resolveClientId(clientId);
+        const health = await files.rpc(id, 'client.exec_health', {}, 30_000);
+        if (!health.ok && attemptFix) {
+          try {
+            const fix = await files.rpc(id, 'client.fix_session', {}, 30_000);
+            return textResult({ ...health, fix });
+          } catch (fixError) {
+            return textResult({ ...health, fixError: fixError.message });
+          }
+        }
+        return textResult(health);
+      } catch (error) {
+        return errorResult(error);
+      }
+    },
+  );
+
+  server.registerTool(
     'ops_agent_upgrade',
     {
       title: '升级客户端 Agent',
@@ -509,11 +542,11 @@ function createMcpServer({ config, gateway, jobs, files, store, logger }) {
     {
       title: '获取客户端信息',
       description:
-        '获取客户端主机信息：OS、CPU、内存、磁盘、网卡、登录用户、运行时间、Agent 版本等。',
+        '获取客户端主机信息：OS、CPU、内存、磁盘、网卡、登录用户、运行时间、Agent 版本等。include 加 exec 可同时探测能否执行命令（识别 0xC0000142）。',
       inputSchema: {
         clientId: z.string().describe('客户端 ID 或名称'),
         include: z
-          .array(z.enum(['disks', 'network', 'cpu', 'users', 'caps']))
+          .array(z.enum(['disks', 'network', 'cpu', 'users', 'caps', 'exec']))
           .optional()
           .describe('需要额外采集的项'),
       },
