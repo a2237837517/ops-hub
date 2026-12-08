@@ -81,3 +81,5 @@ func currentUserName() string { return "" }
 func applyUpgrade(_, _ string) error {
 	return fmt.Errorf("当前平台不支持远程升级")
 }
+
+func osGeteuid() int { return -1 }

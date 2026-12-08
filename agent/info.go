@@ -93,6 +93,10 @@ func collectInfo(include []string) map[string]any {
 	if want("users") {
 		result["users"] = collectUsers()
 	}
+	// 环境预检：调用方据此决定用哪种写法，避免反复试错 cmdlet / PS 版本
+	if want("caps") {
+		result["caps"] = probeShellCaps()
+	}
 	if avg, err := load.Avg(); err == nil {
 		result["load"] = map[string]any{
 			"load1":  avg.Load1,

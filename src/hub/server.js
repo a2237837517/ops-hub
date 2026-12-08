@@ -650,6 +650,7 @@ export async function startHub(config) {
       command: req.body.command,
       shell: req.body.shell,
       cwd: req.body.cwd,
+      env: req.body.env,
       timeoutMs: req.body.timeoutMs,
       approveDangerous: Boolean(req.body.approveDangerous),
       createdBy: 'web',

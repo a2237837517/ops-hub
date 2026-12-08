@@ -118,6 +118,9 @@ func encodeText(text, encodingName string) ([]byte, error) {
 	switch strings.ToLower(strings.TrimSpace(encodingName)) {
 	case "", "utf-8", "utf8":
 		return []byte(text), nil
+	case "utf-8-bom", "utf8bom":
+		// PowerShell 5.1 默认按 ANSI 读无 BOM 文件，中文脚本必须带 BOM
+		return append([]byte{0xEF, 0xBB, 0xBF}, []byte(text)...), nil
 	case "gbk":
 		out, _, err := transform.Bytes(simplifiedchinese.GBK.NewEncoder(), []byte(text))
 		return out, err

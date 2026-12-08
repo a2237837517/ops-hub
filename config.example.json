@@ -15,7 +15,7 @@
     "adminToken": "change-me-admin-token"
   },
   "limits": {
-    "maxConcurrentJobsPerClient": 4,
+    "maxConcurrentJobsPerClient": -1,
     "maxOutputBytesPerJob": 52428800,
     "maxChunkBytes": 262144,
     "maxTransferKBps": 0,

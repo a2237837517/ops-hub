@@ -344,10 +344,20 @@
 
     const active = data.activeJobs || {};
     const clientById = new Map(state.clients.map((c) => [c.id, c]));
-    const limit = Number(limits.maxConcurrentJobsPerClient?.value) || 4;
+    // -1 = 不限制，此时不显示百分比（没有分母）
+    const rawLimit = Number(limits.maxConcurrentJobsPerClient?.value);
+    const unlimited = !Number.isFinite(rawLimit) || rawLimit === -1;
+    const limit = unlimited ? null : rawLimit;
     const rows = Object.entries(active).map(([clientId, count]) => {
       const client = clientById.get(clientId);
       const name = client ? client.name || client.hostname || clientId : clientId;
+      if (unlimited) {
+        return `<tr>
+        <td>${escapeHtml(name)}</td>
+        <td class="ok">${count} / 不限</td>
+        <td><div class="bar"><span style="width:0%"></span></div></td>
+      </tr>`;
+      }
       const pct = Math.min(100, Math.round((count / limit) * 100));
       const cls = count >= limit ? 'error' : count / limit >= 0.75 ? 'warn' : 'ok';
       return `<tr>

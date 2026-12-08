@@ -176,6 +176,10 @@ test('MCP endpoint rejects missing token and lists tools with token', async (t) 
   const text = await response.text();
   assert.match(text, /ops_exec/);
   assert.match(text, /ops_tail_file/);
+  // 提高效率的批量/原子/等待/直拉工具必须注册上
+  for (const tool of ['ops_exec_batch', 'ops_run_script', 'ops_wait', 'ops_fetch_url']) {
+    assert.match(text, new RegExp(tool));
+  }
 });
 
 async function connectAgent(port, hello) {

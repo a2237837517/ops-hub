@@ -44,7 +44,8 @@ test('GET /api/settings 只暴露 3 个关键限额，且支持 -1 不限制', a
   ]);
 
   const conc = res.body.limits.maxConcurrentJobsPerClient;
-  assert.equal(conc.value, 4);
+  // 默认不限制并发（-1），批量执行工具依赖这一点
+  assert.equal(conc.value, -1);
   assert.equal(conc.min, -1);
   assert.equal(conc.allowUnlimited, true);
 
@@ -116,7 +117,7 @@ test('PUT /api/settings 越界值被拒且不落盘', async (t) => {
   assert.equal(res.status, 400);
   assert.equal(res.body.success, false);
   assert.match(res.body.message, /-1 或/);
-  assert.equal(config.limits.maxConcurrentJobsPerClient, 4);
+  assert.equal(config.limits.maxConcurrentJobsPerClient, -1);
   assert.equal(fs.existsSync(path.join(dir, 'data', 'settings.json')), false);
 });
 

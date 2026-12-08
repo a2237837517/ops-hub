@@ -366,6 +366,13 @@ export class FileManager {
     return this.gateway.rpc(clientId, 'client.info', params, 30_000);
   }
 
+  // 通用 RPC 透传：给 hub 侧新增能力（如 file.fetch）用，不必每加一个方法都改这里。
+  // 调用前请确认 agent 版本支持该方法，否则会返回 unknown rpc method。
+  rpc(clientId, method, params = {}, timeoutMs = 60_000) {
+    this.store.audit('rpc', { clientId, method });
+    return this.gateway.rpc(clientId, method, params, timeoutMs);
+  }
+
   clientStats(clientId, params = {}) {
     return this.gateway.rpc(clientId, 'client.stats', params, 30_000);
   }

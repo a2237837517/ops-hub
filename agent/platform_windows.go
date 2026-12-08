@@ -295,3 +295,6 @@ del "%%~f0"
 	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: 0x00000008 | 0x00000200}
 	return cmd.Start()
 }
+
+// Windows 没有 euid 概念，权限探测走 isElevatedWindows。
+func osGeteuid() int { return -1 }
