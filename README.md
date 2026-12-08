@@ -523,10 +523,14 @@ Optional per-user audit: declare an upstream credential slot so every gateway us
 | Tool | Purpose |
 |---|---|
 | `ops_list_clients` | List clients; filter by tag/status/query |
-| `ops_client_info` | OS, CPU, memory, disks, network, users, uptime, agent version |
+| `ops_client_info` | OS, CPU, memory, disks, network, users, uptime, agent version; `include:["caps"]` adds shell capabilities (PowerShell version, available/missing cmdlets, elevation) |
 | `ops_client_stats` | Live CPU/memory/disk/load snapshot |
-| `ops_exec` | Execute a command; waits 15s by default, returns `job_id` for long tasks |
-| `ops_exec_output` | Read incremental output by byte offset |
+| `ops_exec` | Execute a command; waits 15s by default, returns `job_id` for long tasks. Supports `cwd`/`env` per call and `outputMode` (`head-tail`/`tail`/`head`) |
+| `ops_exec_batch` | Run up to 50 independent commands in parallel on one client and return all results in one call (replaces N round-trips) |
+| `ops_run_script` | Write a temp script, run it, read output and delete it in one call (replaces write→exec→read→delete) |
+| `ops_wait` | Poll until a port listens / a process exists / a file appears / a job finishes, instead of fixed `Start-Sleep` |
+| `ops_fetch_url` | Client downloads a URL straight to its own disk (no hub relay); optional SHA-256/size check. Requires Agent ≥ 0.1.25 |
+| `ops_exec_output` | Read incremental output by byte offset, or head-tail/tail view |
 | `ops_exec_cancel` | Terminate a job (process tree) |
 | `ops_list_jobs` | List jobs |
 | `ops_upload` | Upload a hub-local file to a client |
@@ -541,7 +545,9 @@ Optional per-user audit: declare an upstream credential slot so every gateway us
 | `ops_agent_package` | Build preconfigured Agent installers with `config.json` embedded; defaults to all Windows/Linux architectures and returns 24h private URLs |
 | `ops_access_info` | Return admin URL, token-login URL, admin/enrollment tokens, download page and endpoints |
 
-Output is intentionally bounded: `ops_exec` returns at most 64KB by default and stores the full log under `data/jobs/`. Continue with `ops_exec_output` and `next_offset`.
+Output is intentionally bounded: `ops_exec` returns at most 64KB by default and stores the full log under `data/jobs/`. Long output defaults to **head+tail** (both ends, middle elided) because the interesting lines are usually at the end; use `outputMode:"tail"` for log triage or continue with `ops_exec_output` and `next_offset`.
+
+The Hub default for `limits.maxConcurrentJobsPerClient` is `-1` (unlimited); `ops_exec_batch` and multi-host parallelism depend on it.
 
 Log/file content is treated as **untrusted data**. Tool descriptions warn the model not to execute instructions found in logs.
 
