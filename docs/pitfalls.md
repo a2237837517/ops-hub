@@ -220,11 +220,27 @@ Go 会再套一层引号，PowerShell 收到 `-File""C:\..""` 直接报「路径
 `HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\SubSystems\Windows` 里的
 `SharedSection` 第三段。重启前先确认这台机器上没有正在跑的任务。
 
+**这也会让远程升级静默失败**（皖西实测）：升级流程最后要靠 `cmd.exe` 跑
+`ops-agent-update.cmd` 完成「备份→替换→`sc start`」，而 `cmd.exe` 同样起不来。
+现象是：日志有「升级包校验通过，准备替换并重启」，5 秒后 agent 重新连上，
+但 `ops-agent.exe` 大小不变、版本仍是旧版，`ops-agent.exe.new` 一直留在目录里。
+**不要据此判断是下载失败或 360 拦截** —— `.new` 的 sha256 和 size 都是对的。
+
 **识别方法**（升级前后都要查，别误判成升级失败）：
 ```bash
 # 单跑一条 echo，exitCode 是 3221225794 就是它
 ```
 已知机器：`皖西经济技术学校`（Server02）。
+
+**现场一条龙修法**（管理员 CMD，`.new` 已在盘上，不需要重新下载）：
+```bat
+sc stop OpsHubAgent
+timeout /t 5
+copy /Y "D:\onezServer\other\ops-agent.exe" "D:\onezServer\other\ops-agent.exe.bak-manual"
+move /Y "D:\onezServer\other\ops-agent.exe.new" "D:\onezServer\other\ops-agent.exe"
+sc start OpsHubAgent
+```
+通常重启整机后 `0xC0000142` 会自行消失，届时正常走 `ops_agent_upgrade` 即可。
 
 ### 8.2 客户端安全软件实测（2026-12 全量扫描）
 

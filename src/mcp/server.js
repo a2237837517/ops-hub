@@ -433,16 +433,71 @@ function createMcpServer({ config, gateway, jobs, files, store, logger }) {
     {
       title: '升级客户端 Agent',
       description:
-        '让在线客户端下载、校验并安装最新 Agent 版本，随后自动重启服务。升级期间客户端会短暂离线。',
+        '让在线客户端下载、校验并安装最新 Agent 版本，随后自动重启服务。校验版本确实变化后才算成功：升级靠 cmd 跑替换脚本，客户端 shell 起不来时会静默失败。',
       inputSchema: {
         clientId: z.string().describe('客户端 ID 或名称'),
+        verifyMs: z
+          .number()
+          .int()
+          .min(0)
+          .max(180000)
+          .optional()
+          .describe('升级后等待并校验版本的毫秒数，默认 30000；0 表示只下发不校验'),
       },
     },
-    async ({ clientId }) => {
+    async ({ clientId, verifyMs = 30_000 }) => {
       try {
         const result = requestUpgrade({ config, store, gateway, clientId, logger });
         if (result.error) throw new Error(result.error);
-        return textResult({ success: true, ...result });
+
+        const agent = store.findAgent(clientId);
+        const id = agent.id;
+        const before = String(agent.version || '');
+
+        if (!verifyMs) return textResult({ success: true, ...result });
+
+        const deadline = Date.now() + verifyMs;
+        let now = before;
+        while (Date.now() < deadline) {
+          await new Promise((resolve) => setTimeout(resolve, 2000));
+          const current = store.getAgent(id);
+          if (!current) break;
+          now = String(current.version || '');
+          if (now && now !== before) break;
+        }
+
+        if (now !== before) {
+          return textResult({ success: true, ...result, versionBefore: before, versionAfter: now, verified: true });
+        }
+
+        // 版本没变：升级脚本大概率没有跑起来。用一条 echo 探活来区分两种原因。
+        let execProblem = null;
+        try {
+          const probe = await jobs.startJob(id, {
+            command: process.platform === 'win32' ? 'echo probe' : 'echo probe',
+            shell: /windows/i.test(String(agent.os || '')) ? 'cmd' : 'bash',
+            timeoutMs: 8000,
+            createdBy: 'mcp',
+          });
+          const done = await jobs.waitForJob(probe.id, 8000);
+          if (done.exitCode === 3221225794) execProblem = '0xC0000142';
+          else if (done.status !== 'exited') execProblem = done.status;
+        } catch (probeError) {
+          execProblem = probeError.message;
+        }
+
+        const hint = execProblem === '0xC0000142'
+          ? '客户端起不了子进程（0xC0000142，服务会话资源耗尽），升级脚本 ops-agent-update.cmd 无法执行。需现场重启机器，或手动替换 ops-agent.exe.new。详见 docs/pitfalls.md §8.1。'
+          : `升级命令已下发但版本未变化（${before} → ${now || '?'}）。检查客户端 ${execProblem ? `执行探测：${execProblem}` : '磁盘上的 ops-agent.exe.new 是否被占用'}。`;
+
+        return textResult({
+          success: true,
+          ...result,
+          versionBefore: before,
+          versionAfter: now || null,
+          verified: false,
+          warning: hint,
+        });
       } catch (error) {
         return errorResult(error);
       }
