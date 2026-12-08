@@ -14,7 +14,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"golang.org/x/sys/windows"
@@ -154,6 +153,9 @@ type serviceHandler struct {
 	configPath string
 }
 
+// 升级后用 SCM 重新拉起时，服务需要以 Stopped 正常返回，让 SCM 决定是否重启；
+// 这里显式区分，避免升级路径和普通停止混在一起。
+
 func (h *serviceHandler) Execute(_ []string, requests <-chan svc.ChangeRequest, changes chan<- svc.Status) (bool, uint32) {
 	changes <- svc.Status{State: svc.StartPending}
 	cfg, err := LoadConfig(h.configPath)
@@ -244,12 +246,31 @@ func installService(configPath string) error {
 
 // ensureServiceRecovery 让老版本安装的服务也具备崩溃自动恢复能力。
 // 安装时已经设置过；这里每次启动再设一次，保证“替换 exe 升级”的机器也能修好。
+// ensureServiceRecovery 让服务具备“异常退出/升级后自动重启”的能力。
+// 全程走 SCM API，不调用 sc.exe：客户端 Session 0 起不了子进程时，sc.exe 也跑不动。
 func ensureServiceRecovery() {
-	_ = exec.Command(
-		"sc.exe", "failure", serviceName,
-		"reset=", "86400",
-		"actions=", "restart/5000/restart/10000/restart/30000",
-	).Run()
+	manager, err := mgr.Connect()
+	if err != nil {
+		return
+	}
+	defer manager.Disconnect()
+	service, err := manager.OpenService(serviceName)
+	if err != nil {
+		return
+	}
+	defer service.Close()
+
+	actions := []mgr.RecoveryAction{
+		{Type: mgr.ServiceRestart, Delay: 5 * time.Second},
+		{Type: mgr.ServiceRestart, Delay: 10 * time.Second},
+		{Type: mgr.ServiceRestart, Delay: 30 * time.Second},
+	}
+	if err := service.SetRecoveryActions(actions, 86400); err != nil {
+		return
+	}
+	// 关键：升级后进程是正常退出（exit 0），默认不会被当成失败。
+	// 打开这个开关，非崩溃退出也会触发上面的重启动作，升级才能真正完成热重启。
+	_ = service.SetRecoveryActionsOnNonCrashFailures(true)
 }
 
 func uninstallService() error {
@@ -272,28 +293,82 @@ func uninstallService() error {
 	return nil
 }
 
+// applyUpgrade 在进程内完成「替换二进制 + 重启服务」，不再依赖外部 cmd.exe。
+//
+// 原来的实现写一个 ops-agent-update.cmd 再 cmd.exe /c 执行，缺点很致命：
+//   - 客户端 Session 0 起不了子进程时（0xC0000142），cmd.exe 直接失败，升级静默失败；
+//   - 依赖 `sc stop` 之后的固定等待，慢且容易卡在中间态。
+//
+// 新实现只做文件操作，重启交给 SCM：
+//  1. 把当前 exe 改名成 .bak，再把 .new 改名成正式名（Windows 允许重命名运行中的映像）；
+//  2. 更新服务配置指向新 exe；
+//  3. 本进程返回后由 SCM 拉起（服务模式下 Execute 正常返回 → SCM 启动服务）。
 func applyUpgrade(exePath, newPath string) error {
-	dir := filepath.Dir(exePath)
-	helper := filepath.Join(dir, "ops-agent-update.cmd")
-	script := fmt.Sprintf(`@echo off
-setlocal
-timeout /t 3 /nobreak >nul
-sc stop %s >nul 2>&1
-powershell -NoProfile -Command "for($i=0;$i -lt 60;$i++){ if((Get-Service -Name '%s').Status -eq 'Stopped'){ exit 0 }; Start-Sleep -Seconds 2 }; exit 1"
-if errorlevel 1 exit /b 1
-copy /Y "%s" "%s.bak" >nul 2>&1
-copy /Y "%s" "%s" >nul
-if errorlevel 1 exit /b 1
-del "%s" >nul 2>&1
-sc start %s >nul
-del "%%~f0"
-`, serviceName, serviceName, exePath, exePath, newPath, exePath, newPath, serviceName)
-	if err := os.WriteFile(helper, []byte(script), 0o755); err != nil {
-		return err
+	backup := exePath + ".bak"
+
+	// 先删旧的 .bak：改名不会覆盖已存在的目标。
+	_ = os.Remove(backup)
+
+	// 当前进程正在执行的映像不能删除或覆盖，但可以改名。
+	if err := os.Rename(exePath, backup); err != nil {
+		return fmt.Errorf("重命名当前程序失败: %w", err)
 	}
-	cmd := exec.Command("cmd.exe", "/c", helper)
-	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: 0x00000008 | 0x00000200}
-	return cmd.Start()
+	if err := os.Rename(newPath, exePath); err != nil {
+		// 顶不上去必须把自己挪回来，否则机器上就没有可执行文件了。
+		_ = os.Rename(backup, exePath)
+		return fmt.Errorf("替换新程序失败: %w", err)
+	}
+
+	if isServiceMode() {
+		// 只更新配置，不在这里 Start：当前进程还没退出，SCM 会把它当成已在运行。
+		if err := updateServiceBinaryPath(exePath); err != nil {
+			return fmt.Errorf("更新服务配置失败: %w", err)
+		}
+		return nil
+	}
+
+	// 前台模式：按原命令行重新拉起一个新进程，然后让当前进程退出。
+	args := append([]string{"run"}, os.Args[2:]...)
+	cmd := exec.Command(exePath, args...)
+	cmd.Dir = filepath.Dir(exePath)
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("重新启动 agent 失败: %w", err)
+	}
+	return nil
+}
+
+// updateServiceBinaryPath 只改服务指向的可执行文件路径，不启动服务。
+// 服务重启由 SCM 在进程退出后完成。
+func updateServiceBinaryPath(exePath string) error {
+	manager, err := mgr.Connect()
+	if err != nil {
+		return fmt.Errorf("连接服务管理器失败: %w", err)
+	}
+	defer manager.Disconnect()
+
+	service, err := manager.OpenService(serviceName)
+	if err != nil {
+		return fmt.Errorf("打开服务失败: %w", err)
+	}
+	defer service.Close()
+
+	cfg, err := service.Config()
+	if err != nil {
+		return fmt.Errorf("读取服务配置失败: %w", err)
+	}
+	// 保留原有启动参数，只替换程序路径。
+	args := ""
+	if idx := strings.Index(strings.ToLower(cfg.BinaryPathName), `" run`); idx >= 0 {
+		args = cfg.BinaryPathName[idx+1:]
+	} else {
+		// 兜底：原配置没有引号时按空格切出 exe 之后的部分
+		fields := strings.Fields(cfg.BinaryPathName)
+		if len(fields) > 1 {
+			args = " " + strings.Join(fields[1:], " ")
+		}
+	}
+	cfg.BinaryPathName = fmt.Sprintf(`"%s"%s`, exePath, args)
+	return service.UpdateConfig(cfg)
 }
 
 // Windows 没有 euid 概念，权限探测走 isElevatedWindows。

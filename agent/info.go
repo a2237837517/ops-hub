@@ -97,6 +97,7 @@ func collectInfo(include []string) map[string]any {
 	if want("caps") {
 		result["caps"] = probeShellCaps()
 	}
+
 	if avg, err := load.Avg(); err == nil {
 		result["load"] = map[string]any{
 			"load1":  avg.Load1,

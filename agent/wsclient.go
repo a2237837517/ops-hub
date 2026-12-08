@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"runtime"
+	"strings"
 	"sync"
 	"time"
 
@@ -402,10 +403,35 @@ func (a *Agent) dispatchRPC(method string, raw json.RawMessage) (any, error) {
 			Include []string `json:"include"`
 		}
 		_ = json.Unmarshal(raw, &params)
-		return collectInfo(params.Include), nil
+		info := collectInfo(params.Include)
+		// 执行能力探测：0xC0000142 会让 agent 在线却完全无法执行命令，
+		// 带上这个字段就不用先跑一条命令去猜。
+		for _, item := range params.Include {
+			if strings.EqualFold(item, "exec") {
+				info["execHealth"] = a.probeExec()
+				break
+			}
+		}
+		return info, nil
 
 	case "client.stats":
 		return collectStats(), nil
+
+	case "client.exec_health":
+		return a.probeExec(), nil
+
+	case "client.fix_session":
+		if runtime.GOOS != "windows" {
+			return nil, fmt.Errorf("仅 Windows 支持")
+		}
+		if err := raiseSharedSection(4096); err != nil {
+			return nil, err
+		}
+		return map[string]any{
+			"ok":      true,
+			"message": "SharedSection 服务段已调整为 4096；重启机器后彻底生效",
+			"rebootRequired": true,
+		}, nil
 
 	case "file.read":
 		var params FileReadParams
