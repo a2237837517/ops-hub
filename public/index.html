@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Ops Hub</title>
-  <link rel="stylesheet" href="style.css?v=20261125b" />
+  <link rel="stylesheet" href="style.css?v=20261210a" />
 </head>
 <body>
   <div id="login" class="login hidden">
@@ -146,6 +146,7 @@
                 <button class="ghost" data-bulk-mode="central" data-bulk-on="1">全部开</button>
                 <button class="ghost danger" data-bulk-mode="central" data-bulk-on="0">全部关</button>
                 <button class="ghost" data-copy-all="central">复制全部</button>
+                <button class="ghost" data-test-latency="central">一键测延时</button>
               </span>
               <span class="muted small-text">
                 连 <code id="mode1-endpoint">-</code>。需要阿里云安全组放行端口。
@@ -160,6 +161,7 @@
                     <th>出口 IP</th>
                     <th>代理</th>
                     <th>连接</th>
+                    <th>延时</th>
                     <th>配置</th>
                   </tr>
                 </thead>
@@ -190,6 +192,7 @@
                     <th>出口 IP</th>
                     <th>代理</th>
                     <th>连接</th>
+                    <th>延时</th>
                     <th>配置</th>
                   </tr>
                 </thead>
@@ -220,6 +223,7 @@
                     <th>出口 IP</th>
                     <th>代理</th>
                     <th>连接</th>
+                    <th>延时</th>
                     <th>转发规则</th>
                   </tr>
                 </thead>
@@ -419,6 +423,6 @@
     </div>
   </div>
 
-  <script src="app.js?v=20261125b"></script>
+  <script src="app.js?v=20261210a"></script>
 </body>
 </html>

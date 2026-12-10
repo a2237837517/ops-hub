@@ -21,6 +21,10 @@
     selectedFile: null,
     tailCursor: null,
     collapsedGroups: new Set(),
+    // 测延时结果缓存：clientId -> { ms, error, at }
+    // 表格每 5 秒会自动重绘，结果必须留在 state 里才不会一闪就没
+    latency: new Map(),
+    latencyTesting: new Set(),
   };
 
   const $ = (id) => document.getElementById(id);
@@ -448,7 +452,7 @@
     const body = $(tbodyId);
     if (!body) return;
     if (!clients.length) {
-      body.innerHTML = '<tr><td colspan="5" class="muted">没有在线客户端</td></tr>';
+      body.innerHTML = '<tr><td colspan="6" class="muted">没有在线客户端</td></tr>';
       return;
     }
     // 模式③需要显示已保存的转发规则
@@ -489,11 +493,14 @@
             </button>
           </td>
           <td>${streams > 0 ? `<span class="proxy-stream-badge active">${streams}</span>` : '<span class="proxy-stream-badge">0</span>'}</td>
+          <td class="lat-cell" data-lat-cell="${escapeHtml(c.id)}">${latencyCellHtml(c.id)}</td>
           <td class="fwd-cell">
-            ${rules}
-            <button class="ghost" data-copy="${escapeHtml(c.id)}" data-mode="${mode}"
-                    ${enabled ? '' : 'disabled title="先打开代理"'}>+ 添加</button>
-            <button class="ghost" data-goto="${escapeHtml(c.id)}" title="打开该客户端管理页">管理</button>
+            <div class="fwd-inner">
+              ${rules}
+              <button class="ghost" data-copy="${escapeHtml(c.id)}" data-mode="${mode}"
+                      ${enabled ? '' : 'disabled title="先打开代理"'}>+ 添加</button>
+              <button class="ghost" data-goto="${escapeHtml(c.id)}" title="打开该客户端管理页">管理</button>
+            </div>
           </td>
         </tr>`;
         }
@@ -514,14 +521,22 @@
             </button>
           </td>
           <td>${streams > 0 ? `<span class="proxy-stream-badge active">${streams}</span>` : '<span class="proxy-stream-badge">0</span>'}</td>
+          <td class="lat-cell" data-lat-cell="${escapeHtml(c.id)}">${latencyCellHtml(c.id)}</td>
           <td class="fwd-cell">
-            <button class="ghost" data-copy="${escapeHtml(c.id)}" data-mode="${mode}"
-                    ${enabled ? '' : 'disabled title="先打开代理"'}>复制配置</button>
-            <button class="ghost" data-goto="${escapeHtml(c.id)}" title="打开该客户端管理页">管理</button>
+            <div class="fwd-inner">
+              <button class="ghost" data-copy="${escapeHtml(c.id)}" data-mode="${mode}"
+                      ${enabled ? '' : 'disabled title="先打开代理"'}>复制配置</button>
+              <button class="ghost" data-goto="${escapeHtml(c.id)}" title="打开该客户端管理页">管理</button>
+            </div>
           </td>
         </tr>`;
       })
       .join('');
+
+    // 测延时：单个客户端（结果 span 也可点，重复测）
+    for (const cell of body.querySelectorAll('[data-lat-cell]')) {
+      bindLatencyCell(cell);
+    }
 
     // 跳转到该客户端管理页
     for (const btn of body.querySelectorAll('[data-goto]')) {
@@ -648,6 +663,105 @@
         btn.textContent = '已复制';
         setTimeout(() => { btn.textContent = '复制配置'; }, 1500);
       });
+    }
+  }
+
+  // ===== 测延时 =====
+  // 按延迟分级：<80ms 绿、<200ms 黄、<500ms 橙、其余红。
+  function latencyClass(ms) {
+    if (!Number.isFinite(ms)) return 'lat-bad';
+    if (ms < 80) return 'lat-good';
+    if (ms < 200) return 'lat-ok';
+    if (ms < 500) return 'lat-warn';
+    return 'lat-bad';
+  }
+
+  // 延时单元格内容完全由 state.latency 决定，重绘时自然带回来
+  function latencyCellHtml(clientId) {
+    if (state.latencyTesting.has(clientId)) {
+      return '<span class="lat-value lat-testing">测…</span>';
+    }
+    const rec = state.latency.get(clientId);
+    if (!rec) {
+      return `<button class="ghost lat-btn" data-latency="${escapeHtml(clientId)}" title="点击测延时">测</button>`;
+    }
+    if (rec.error) {
+      return `<span class="lat-value lat-bad" title="${escapeHtml(rec.error)}">失败</span>`;
+    }
+    const cls = latencyClass(rec.ms);
+    const text = rec.ms < 10 ? rec.ms.toFixed(1) : String(Math.round(rec.ms));
+    return `<span class="lat-value ${cls}" title="点击重新测">${text}<small>ms</small></span>`;
+  }
+
+  // 只更新页面上的单元格，不整表重绘
+  function paintLatency(clientId) {
+    const cells = document.querySelectorAll(`[data-lat-cell="${CSS.escape(clientId)}"]`);
+    for (const cell of cells) {
+      cell.innerHTML = latencyCellHtml(clientId);
+      bindLatencyCell(cell);
+    }
+  }
+
+  // 单元格里的「测」按钮和结果 span（重复测）都要能点
+  function bindLatencyCell(cell) {
+    const target = cell.querySelector('[data-latency]') || cell.querySelector('.lat-value');
+    if (!target) return;
+    const clientId = cell.dataset.latCell;
+    target.style.cursor = 'pointer';
+    target.addEventListener('click', () => measureLatency(clientId));
+  }
+
+  async function measureLatency(clientId) {
+    if (state.latencyTesting.has(clientId)) return null;
+    state.latencyTesting.add(clientId);
+    paintLatency(clientId);
+    try {
+      const data = await api(`/api/clients/${encodeURIComponent(clientId)}/latency?rounds=3`);
+      state.latency.set(clientId, { ms: data.latencyMs, at: Date.now() });
+      return data.latencyMs;
+    } catch (error) {
+      state.latency.set(clientId, { error: error.message, at: Date.now() });
+      return null;
+    } finally {
+      state.latencyTesting.delete(clientId);
+      paintLatency(clientId);
+    }
+  }
+
+  // 一键测全部在线客户端的延时（并发 6，避免一次性打爆）
+  async function measureAllLatency(triggerBtn) {
+    const clients = (state.socks5?.clients || []).map((c) => c.id);
+    if (!clients.length) {
+      alert('没有在线客户端');
+      return;
+    }
+    const prev = triggerBtn ? triggerBtn.textContent : '';
+    if (triggerBtn) {
+      triggerBtn.disabled = true;
+      triggerBtn.textContent = `测速中 0/${clients.length}`;
+    }
+    let done = 0;
+    const results = [];
+    const queue = [...clients];
+    const worker = async () => {
+      while (queue.length) {
+        const id = queue.shift();
+        const ms = await measureLatency(id);
+        results.push(ms);
+        done += 1;
+        if (triggerBtn) triggerBtn.textContent = `测速中 ${done}/${clients.length}`;
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(6, clients.length) }, worker));
+    const ok = results.filter((v) => Number.isFinite(v));
+    if (triggerBtn) {
+      triggerBtn.textContent = ok.length
+        ? `完成 平均${Math.round(ok.reduce((a, b) => a + b, 0) / ok.length)}ms`
+        : '测速失败';
+      setTimeout(() => {
+        triggerBtn.textContent = prev || '一键测延时';
+        triggerBtn.disabled = false;
+      }, 3000);
     }
   }
 
@@ -783,13 +897,13 @@
     setActiveNav('proxy');
     switchView('proxy-view');
     for (const id of ['tbl-central', 'tbl-encrypted', 'tbl-forward']) {
-      $(id).innerHTML = '<tr><td colspan="5" class="muted">加载中...</td></tr>';
+      $(id).innerHTML = '<tr><td colspan="6" class="muted">加载中...</td></tr>';
     }
     try {
       await loadProxyOverview();
     } catch (error) {
       for (const id of ['tbl-central', 'tbl-encrypted', 'tbl-forward']) {
-        $(id).innerHTML = `<tr><td colspan="5" class="error">加载失败: ${escapeHtml(error.message)}</td></tr>`;
+        $(id).innerHTML = `<tr><td colspan="6" class="error">加载失败: ${escapeHtml(error.message)}</td></tr>`;
       }
     }
   }
@@ -1457,6 +1571,9 @@
   }
   for (const btn of document.querySelectorAll('[data-copy-all]')) {
     btn.addEventListener('click', () => copyAllYaml(btn.dataset.copyAll));
+  }
+  for (const btn of document.querySelectorAll('[data-test-latency]')) {
+    btn.addEventListener('click', () => measureAllLatency(btn));
   }
   $('refresh-client-btn').addEventListener('click', () => refreshClientInfo().catch((e) => alert(e.message)));
   $('rename-client-btn').addEventListener('click', () => renameClient());
@@ -2379,8 +2496,12 @@
       loadAgentVersions().catch(() => {});
       setInterval(() => loadClients().catch(() => {}), 15000);
       // 代理总览页打开时，连接数每 5 秒刷新一次
+      // 代理总览页 5 秒刷新一次；正在测延时的时候跳过，
+      // 否则重绘会把「测…」和刚出的结果冲掉（用户看到结果一闪就没）。
       setInterval(() => {
-        if (state.view === 'proxy') loadProxyOverview().catch(() => {});
+        if (state.view !== 'proxy') return;
+        if (state.latencyTesting.size > 0) return;
+        loadProxyOverview().catch(() => {});
       }, 5000);
     } catch {
       showLogin();
