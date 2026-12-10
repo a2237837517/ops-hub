@@ -336,6 +336,24 @@ export async function startHub(config) {
     res.json({ success: true, socks5: socks5Info() });
   });
 
+  // 测客户端延时：在 agent 的 WebSocket 上做一次 RPC 往返。
+  // 走的是和命令同一条链路，测出来就是「hub 到该客户端的实际往返延迟」。
+  // 多测几次取最小值，避开偶发抖动（TCP 排队、GC 停顿）。
+  app.get('/api/clients/:id/latency', asyncHandler(async (req, res) => {
+    const agent = store.findAgent(req.params.id);
+    if (!agent) return res.status(404).json({ success: false, message: 'client not found' });
+    if (!gateway.getConnection(agent.id)) {
+      return res.status(409).json({ success: false, message: '客户端不在线' });
+    }
+    const rounds = Math.min(Math.max(Number(req.query.rounds) || 3, 1), 10);
+    try {
+      const result = await gateway.pingLatency(agent.id, { rounds });
+      res.json({ success: true, clientId: agent.id, ...result });
+    } catch (error) {
+      res.status(502).json({ success: false, message: error.message });
+    }
+  }));
+
   app.post('/api/socks5/enable', (req, res) => {
     try {
       if (!config.socks5.token) config.socks5.token = randomToken(32);

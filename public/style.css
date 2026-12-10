@@ -811,16 +811,17 @@ td.command { max-width: 420px; overflow: hidden; text-overflow: ellipsis; }
 .proxy-summary-label { font-size: 11px; color: var(--muted); }
 .proxy-summary-value { font-size: 16px; font-weight: 600; }
 .proxy-table-wrap { max-height: none; }
-/* 代理表列宽：客户端 26% / IP 16% / 开关 14% / 连接 8% / 配置 36% */
+/* 代理表列宽：客户端 24% / IP 14% / 开关 12% / 连接 7% / 延时 10% / 配置 33% */
 .proxy-table { table-layout: fixed; width: 100%; }
 .proxy-table td, .proxy-table th { white-space: normal; }
-.proxy-table td:nth-child(1), .proxy-table th:nth-child(1) { width: 26%; }
-.proxy-table td:nth-child(2), .proxy-table th:nth-child(2) { width: 16%; }
-.proxy-table td:nth-child(3), .proxy-table th:nth-child(3) { width: 14%; }
-.proxy-table td:nth-child(4), .proxy-table th:nth-child(4) { width: 8%; }
-.proxy-table td:nth-child(5), .proxy-table th:nth-child(5) { width: 36%; }
+.proxy-table td:nth-child(1), .proxy-table th:nth-child(1) { width: 24%; }
+.proxy-table td:nth-child(2), .proxy-table th:nth-child(2) { width: 14%; }
+.proxy-table td:nth-child(3), .proxy-table th:nth-child(3) { width: 12%; }
+.proxy-table td:nth-child(4), .proxy-table th:nth-child(4) { width: 7%; }
+.proxy-table td:nth-child(5), .proxy-table th:nth-child(5) { width: 10%; }
+.proxy-table td:nth-child(6), .proxy-table th:nth-child(6) { width: 33%; }
 .proxy-table td:nth-child(5) { display: table-cell; }
-.proxy-table td:nth-child(5) .ghost { margin: 2px 4px 2px 0; }
+.proxy-table td:nth-child(6) .ghost { margin: 2px 4px 2px 0; }
 
 .proxy-table { table-layout: fixed; width: 100%; }
 .proxy-table td { vertical-align: middle; }
@@ -835,6 +836,22 @@ td.command { max-width: 420px; overflow: hidden; text-overflow: ellipsis; }
   border-color: #2e9e5b; color: #2e9e5b; background: rgba(46,158,91,.12);
 }
 .proxy-legend { margin-top: 12px; line-height: 1.7; }
+
+/* 测延时：按钮 + 结果分级 */
+.lat-cell { white-space: nowrap; }
+.lat-btn {
+  min-width: 34px; padding: 3px 10px; font-size: 12px;
+}
+.lat-btn:disabled { opacity: .6; }
+.lat-value {
+  display: inline-block; min-width: 46px; text-align: right;
+  font-variant-numeric: tabular-nums; font-weight: 600; font-size: 13px;
+}
+.lat-value small { margin-left: 2px; font-weight: 400; opacity: .65; font-size: 11px; }
+.lat-good { color: #2e9e5b; }
+.lat-ok   { color: #b58900; }
+.lat-warn { color: #e08b2c; }
+.lat-bad  { color: #d9534f; }
 
 /* 服务状态条 */
 .proxy-service-bar {
@@ -948,7 +965,10 @@ td.command { max-width: 420px; overflow: hidden; text-overflow: ellipsis; }
 .proxy-mode-bulk { margin-left: auto; display: flex; gap: 6px; flex: 0 0 auto; }
 
 /* 端口转发规则标签 */
-.fwd-cell { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+/* 注意：td 必须保持 table-cell，否则在 table-layout:fixed 下不受列宽约束，
+   会把该列压窄、行高被撑大（加延时列时踩过）。用内部 wrapper 做 flex 排列。 */
+.fwd-cell { display: table-cell; }
+.fwd-cell > .fwd-inner { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
 .fwd-chip {
   display: inline-flex; align-items: center; gap: 4px;
   border: 1px solid var(--border); border-radius: 999px;

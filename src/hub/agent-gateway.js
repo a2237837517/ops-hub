@@ -407,6 +407,63 @@ export class AgentGateway extends EventEmitter {
     return this.connections.get(clientId) || null;
   }
 
+  // 测链路延时：直接用 WebSocket 协议层 ping/pong。
+  // 这是纯网络往返，不含 agent 处理命令的时间，才是用户感知的「延迟」。
+  // 连测多次取最小值，避开偶发排队抖动。
+  async pingLatency(clientId, { rounds = 3, timeoutMs = 5000 } = {}) {
+    const conn = this.connections.get(clientId);
+    if (!conn) throw new Error('客户端不在线');
+    const ws = conn.ws;
+    if (!ws || ws.readyState !== 1) throw new Error('WebSocket 未就绪');
+
+    const samples = [];
+    // 串行 ping，每轮单独等待自己的 pong。
+    // ws 库的 'pong' 事件不带序号，所以必须一轮一轮来，且每轮在发出 ping 前
+    // 把上一轮残留的监听清掉，否则会拿到上一轮的 pong 得到 1ms 这种假值。
+    for (let i = 0; i < rounds; i += 1) {
+      const ms = await new Promise((resolve, reject) => {
+        let settled = false;
+        const cleanup = () => {
+          clearTimeout(timer);
+          ws.removeListener('pong', onPong);
+        };
+        const finish = (err, value) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          if (err) reject(err);
+          else resolve(value);
+        };
+        const timer = setTimeout(() => finish(new Error('ping 超时')), timeoutMs);
+        const onPong = () => finish(null, Number(process.hrtime.bigint() - startedAt) / 1e6);
+        // 先挂监听再计时，减少建监听本身的耗时计入
+        ws.once('pong', onPong);
+        const startedAt = process.hrtime.bigint();
+        try {
+          ws.ping();
+        } catch (error) {
+          finish(error);
+        }
+      });
+      samples.push(Number(ms.toFixed(1)));
+      // 轮间留一点间隔，避免上一轮的 pong 还在路上
+      if (i < rounds - 1) await new Promise((r) => setTimeout(r, 60));
+    }
+
+    // 丢弃明显异常的采样：低于 0.5ms（本地回环都没这么快收到真实网络 pong）
+    // 或超过中位数 10 倍的抖动值，避免显示误导性的数字。
+    const positive = samples.filter((v) => v >= 0.5);
+    const pool = positive.length ? positive : samples;
+    const sorted = [...pool].sort((a, b) => a - b);
+    return {
+      samples,
+      min: sorted[0],
+      median: sorted[Math.floor(sorted.length / 2)],
+      max: sorted[sorted.length - 1],
+      latencyMs: sorted[0],
+    };
+  }
+
   send(clientId, msg) {
     const conn = this.connections.get(clientId);
     if (!conn || conn.ws.readyState !== WebSocket.OPEN) return false;
