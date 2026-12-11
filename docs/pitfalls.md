@@ -8,6 +8,15 @@
 
 ---
 
+## 写文档（本项目的硬要求）
+
+- **每用 mcphub/ops-hub 处理完一件事就沉淀一条** → 不写下次同一问题重查一遍；只写这次真遇到的，不预判、不扩写。
+- **一看就知道怎么回事**：症状 → 原因 → 修法 → 验证，四段之内写完 → 写成论文没人看，等于没写。
+- **能一行说清就写进本文件，超过一段才开 `docs/<主题>.md`** → 不要为一个小问题开长文。
+- **要写清「哪个客户端、哪个服务、哪个接口」** → 只写「远程机器慢」等于没写，下次还得从头查。
+
+---
+
 ## 0. 动手前（ops-hub 侧固定动作）
 
 1. `ops_list_clients` 确认目标 `status=online`。离线就停，不要重试。
@@ -26,6 +35,9 @@
 | 命令超长 | `command 太长` | 超过 20000 字符会被拒，改写成文件再执行 |
 | 高危命令 | `DANGEROUS_COMMAND` | 命中 `security.dangerousPatterns` 时必须显式 `approveDangerous:true` |
 | 任务其实是 agent 侧超时 | `job.error === 'timeout'` | 这是 agent 杀的进程树，不是 hub 断线 |
+| **进程身份是 LocalSystem** | 起 Java/Python 服务后报配置全空、回退 jar 默认值（如 `127.0.0.1:3306`） | 经 agent 起的进程不是 Administrator，读不到 `C:\Users\Administrator\...`；要先确认目标服务该读哪份配置，必要时复制到 `C:\Windows\system32\config\systemprofile\` |
+| **PS 脚本里写含 `&&`、中文、大括号** | `表达式或语句中包含意外的标记` / `字符串缺少终止符` | PS 4.0 解析器对中文标点和 `&&` 敏感；改用 `;`、把脚本 `WriteAllText` 成 UTF-8 无 BOM 再 `-File` 执行，或用 `.cmd` 包一层 |
+| **`ops_list_clients` 搜中文显示名搜不到** | `query:"徐州财经"` 返回 0 条 | `listAgents` 只匹配 `id/name/hostname/os/arch/tags`，**不含 `displayName`**；用 clientId、主机名或 `group` 定位 |
 
 轮询模板：
 
