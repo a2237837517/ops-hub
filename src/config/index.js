@@ -27,7 +27,7 @@ const DEFAULTS = {
     port: 1080,
     token: '',
     publicHost: '',
-    maxStreamsPerClient: 16,
+    maxStreamsPerClient: -1,
     idleTimeoutSec: 1800,
     // 允许作为代理出口的客户端白名单。
     // 不设置（undefined）= 全部允许；设为数组 = 只放行列出的 clientId。

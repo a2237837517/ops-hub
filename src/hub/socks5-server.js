@@ -18,6 +18,13 @@ function safeEqual(a, b) {
   return crypto.timingSafeEqual(left, right);
 }
 
+// maxStreamsPerClient <= 0 / 未配置 = 不限制。
+// 不要用 `|| 16` 这类写法：-1 是有效值（不限制），0 也应视为不限制。
+export function exceedsStreamLimit(count, limit) {
+  const max = Number(limit);
+  return Number.isFinite(max) && max > 0 && count >= max;
+}
+
 function writeReply(socket, code) {
   socket.write(Buffer.from([5, code, 0, 1, 0, 0, 0, 0, 0, 0]));
 }
@@ -276,7 +283,7 @@ export class Socks5Server {
     const port = (await reader.read(2)).readUInt16BE(0);
 
     const clientStreams = [...this.streams.values()].filter((item) => item.clientId === agent.id).length;
-    if (clientStreams >= (Number(cfg.maxStreamsPerClient) || 16)) {
+    if (exceedsStreamLimit(clientStreams, cfg.maxStreamsPerClient)) {
       writeReply(socket, REP_NOT_ALLOWED);
       socket.destroy();
       return;

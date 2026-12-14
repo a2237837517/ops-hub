@@ -60,7 +60,7 @@
     "port": 1080,
     "token": "",
     "publicHost": "",
-    "maxStreamsPerClient": 16,
+    "maxStreamsPerClient": -1,
     "idleTimeoutSec": 1800
   }
 }

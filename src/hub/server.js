@@ -245,7 +245,7 @@ export async function startHub(config) {
       ...st,
       publicHost: config.socks5.publicHost || '',
       token: config.socks5.token || '',
-      maxStreamsPerClient: Number(config.socks5.maxStreamsPerClient) || 16,
+      maxStreamsPerClient: Number(config.socks5.maxStreamsPerClient) > 0 ? Number(config.socks5.maxStreamsPerClient) : -1,
       idleTimeoutSec: Number(config.socks5.idleTimeoutSec) || 1800,
       tunnels: tunnelList.length,
       // 三种模式各自的白名单是否放开
@@ -400,7 +400,10 @@ export async function startHub(config) {
       }
       if (body.maxStreamsPerClient !== undefined) {
         const value = Number(body.maxStreamsPerClient);
-        if (!Number.isInteger(value) || value < 1 || value > 128) throw new Error('最大流数 1-128');
+        // -1 = 不限制，与 limits.maxConcurrentJobsPerClient 的约定一致
+        if (!Number.isInteger(value) || (value !== -1 && (value < 1 || value > 128))) {
+          throw new Error('最大流数 -1（不限制）或 1-128');
+        }
         next.maxStreamsPerClient = value;
       }
       if (body.idleTimeoutSec !== undefined) {

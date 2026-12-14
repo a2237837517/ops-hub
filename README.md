@@ -427,7 +427,7 @@ proxies:
 - Username selects the target Agent (`clientId` or registered name)
 - Password is `socks5.token`, separate from the tunnel token
 - Targets are restricted by `tunnel.allowedCidrs` / `tunnel.allowedPorts`
-- TCP only (`udp: false`); idle timeout and per-client stream limits apply
+- TCP only (`udp: false`); per-client stream limit defaults to unlimited (`-1`), idle timeout still applies
 - The listener is configured by `socks5.host/port`; publish the port and open it
   in the cloud security group (ideally only to your egress IP)
 - Plain SOCKS5 has no TLS; use it over VPN/SSH, or keep the source IP allowlist tight
