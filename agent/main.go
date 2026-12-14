@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"syscall"
+	"time"
 )
 
 func main() {
@@ -23,7 +24,16 @@ func main() {
 	}
 	fs := flag.NewFlagSet(command, flag.ExitOnError)
 	configPath := fs.String("config", defaultConfigPath(), "配置文件路径")
+	serviceNameFlag := fs.String("service-name", serviceName, "Windows 服务名（默认 OpsHubAgent，可另起名字做并行测试）")
+	targetExe := fs.String("target-exe", "", "看门狗：目标 agent 路径")
+	backupPath := fs.String("backup", "", "看门狗：旧版本备份路径")
+	targetService := fs.String("target-service", "OpsHubAgent", "看门狗：目标服务名")
+	markerPath := fs.String("marker", "", "看门狗：健康标记文件")
+	statePath := fs.String("state", "", "看门狗：升级状态文件")
+	timeoutSec := fs.Int("timeout", 300, "看门狗：等待新版本健康的秒数")
+	watchdogService := fs.String("watchdog-service", "OpsHubAgentWatchdog", "看门狗服务名")
 	_ = fs.Parse(os.Args[2:])
+	serviceName = *serviceNameFlag
 
 	switch command {
 	case "run":
@@ -35,6 +45,20 @@ func main() {
 			return
 		}
 		runForeground(*configPath)
+
+	case "watchdog":
+		if err := runWatchdog(watchdogOptions{
+			TargetExe:     *targetExe,
+			Backup:        *backupPath,
+			TargetService: *targetService,
+			Marker:        *markerPath,
+			StatePath:     *statePath,
+			Timeout:       time.Duration(*timeoutSec) * time.Second,
+			ServiceName:   *watchdogService,
+		}); err != nil {
+			fmt.Fprintf(os.Stderr, "watchdog error: %v\n", err)
+			os.Exit(1)
+		}
 
 	case "install":
 		if err := installService(*configPath); err != nil {
@@ -115,6 +139,8 @@ func printUsage() {
   ops-agent reset-id                         清除本机客户端身份（会重新注册，clientId 重新生成）
   ops-agent tunnel --server ... --token ... --client ... --forward 13306=127.0.0.1:3306
                                              本地端口转发到目标机器（可重复 --forward）
+  ops-agent watchdog --target-exe ... --backup ... --target-service ... --marker ... --state ...
+                                             Windows: 升级看门狗（服务模式，由 agent 自动安装）
   ops-agent version
   ops-agent help
 

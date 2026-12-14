@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -8,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"strings"
 	"time"
 )
@@ -97,9 +99,22 @@ func (a *Agent) handleUpgrade(msg Incoming) {
 		return
 	}
 
+	// 关键：先让新二进制自己启动一次。看不懂的系统版本、缺 DLL、架构不对，
+	// 都会在这里失败，此时旧进程还在跑，直接取消升级，不会把客户端弄丢。
+	a.log.Infof("升级前自检新版本: %s", newPath)
+	if err := preflightUpgradeBinary(newPath, msg.Version); err != nil {
+		_ = os.Remove(newPath)
+		a.log.Errorf("升级包自检失败，保持当前版本运行: %v", err)
+		_ = a.send(map[string]any{
+			"type":    "agent.upgrade.error",
+			"message": fmt.Sprintf("升级包自检失败，已取消升级: %v", err),
+		})
+		return
+	}
+
 	_ = a.send(map[string]any{"type": "agent.upgrade.ready", "version": msg.Version})
 	a.log.Infof("升级包校验通过，准备替换并重启: %s", newPath)
-	if err := applyUpgrade(exePath, newPath); err != nil {
+	if err := applyUpgrade(exePath, newPath, msg.Version); err != nil {
 		a.log.Errorf("启动升级程序失败: %v", err)
 		_ = a.send(map[string]any{
 			"type":    "agent.upgrade.error",
@@ -112,4 +127,27 @@ func (a *Agent) handleUpgrade(msg Incoming) {
 	time.Sleep(500 * time.Millisecond)
 	a.closeConn()
 	os.Exit(0)
+}
+
+// preflightUpgradeBinary 在替换前跑一次 `new --version`：
+// 如果新二进制因为系统版本 / 缺少 DLL / 架构不对根本起不来，直接取消升级。
+// 这一步比任何回滚都值钱，因为它保证旧进程从头到尾都没被替换。
+func preflightUpgradeBinary(newPath, expectedVersion string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	output, err := exec.CommandContext(ctx, newPath, "version").CombinedOutput()
+	text := strings.TrimSpace(string(output))
+	if err != nil {
+		if ctx.Err() == context.DeadlineExceeded {
+			return fmt.Errorf("新版本启动超时")
+		}
+		return fmt.Errorf("新版本无法启动: %v (%s)", err, text)
+	}
+	if !strings.Contains(text, "ops-hub-agent") {
+		return fmt.Errorf("新版本自检输出异常: %s", text)
+	}
+	if expectedVersion != "" && !strings.Contains(text, expectedVersion) {
+		return fmt.Errorf("新版本自检版本不符: got %q want %s", text, expectedVersion)
+	}
+	return nil
 }

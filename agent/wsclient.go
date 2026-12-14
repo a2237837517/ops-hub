@@ -272,6 +272,8 @@ func (a *Agent) handleMessage(msg Incoming) {
 		}
 		a.log.Infof("注册成功 clientId=%s", a.cfg.ClientID)
 		a.startHeartbeat()
+		// 升级看门狗靠这个时间戳判断新版本是否已经连上 hub。
+		writeHealthMarker()
 		_ = a.send(map[string]any{"type": "agent.info", "info": collectInfo(nil)})
 	case "agent.upgrade":
 		go a.handleUpgrade(msg)

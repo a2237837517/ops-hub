@@ -204,7 +204,9 @@ node index.js token
 
 ## Build the Agent
 
-Requirements: Go 1.20 (the last Go release supporting Windows 7 / Server 2008 R2).
+Requirements: Go 1.20.14 (the last Go release supporting Windows 7 / Server 2008 R2).
+The build script pins Windows builds to `GOTOOLCHAIN=go1.20.14` and fails if the output
+is not `go1.20.x`. Linux builds use the default Go toolchain.
 
 ```bash
 ./scripts/build-agent.sh
@@ -223,7 +225,9 @@ dist/packages/*.zip
 dist/packages/*.tar.gz
 ```
 
-If Go is not installed, use the official Go 1.20 tarball or a `golang:1.20` container. The build script uses `GO_BIN` or `go` from `PATH`.
+If Go is not installed, install Go 1.21+ (the script downloads the `go1.20.14` toolchain
+automatically), or use the official Go 1.20.14 tarball / a `golang:1.20` container.
+`GO_BIN` overrides the go binary.
 
 ---
 
@@ -472,14 +476,25 @@ Click **升级** in the client header (or call `ops_agent_upgrade`) and the Agen
 
 1. downloads the binary from the Hub's own host (URL host is validated)
 2. verifies its SHA-256 against the manifest
-3. writes `<exe>.new` and starts a detached updater
-4. the updater stops the service, replaces the binary (keeps `.bak`), and starts it again
+3. runs `<exe>.new version` as a preflight; if the new binary cannot start on the
+   target OS, the upgrade is cancelled and the running version is untouched
+4. installs a temporary `OpsHubAgentWatchdog` service using the current working
+   binary, with a 5-minute timeout
+5. renames the current exe to `.bak`, moves `.new` into place, updates the SCM
+   service path and exits; SCM (or the watchdog) starts the new version
+6. the new Agent writes `<exe>.health` after it registers with the Hub. The
+   watchdog commits and keeps `.bak` as a manual fallback. If the new Agent does
+   not become healthy within 5 minutes, the watchdog stops it, restores `.bak`,
+   and starts the old service again
 
 The Agent reconnects with the new `version`, which is shown in the client meta
 line. Upgrade requires the Agent to be online and on **0.1.17 or newer** (older
 builds do not understand `agent.upgrade`; the Hub returns a clear error and you
 install once manually). A failed download or checksum leaves the running version
-untouched.
+untouched. The preflight and watchdog are implemented in **0.1.28+**: upgrading
+from an older build still uses that build's old replace logic for the first hop,
+so the target version must be OS-compatible (Windows builds are pinned to Go
+1.20.14 for Windows 7 / Server 2008 R2).
 
 ---
 
