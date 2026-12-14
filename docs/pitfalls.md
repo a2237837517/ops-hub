@@ -212,7 +212,9 @@ Go 会再套一层引号，PowerShell 收到 `-File""C:\..""` 直接报「路径
 
 ## 8. 环境结论（ops-hub 在这批客户端上实测）
 
-- **Windows Server 2012 R2 只能用 Go 1.20 构建的 agent**，Go 1.24 二进制起不来。
+- **Windows 7 / Server 2008 R2 只能用 Go 1.20.14 构建的 agent**：Go 1.21+ 产物依赖
+  `bcryptprimitives.dll!ProcessPrng`，老系统没有该导出，服务装得上但起不来。
+  Server 2012 R2 实测 Go 1.24 可跑，两者不要混为一谈 → 见 §8.3。
 - 隧道访问公网目标要**客户端** `config.json` 的 `allowPublicTargets: true`；
   hub 的 `tunnel.allowedCidrs` 只是前置条件，两者都要满足。
 - 这批学校机器都在运营商/教育网大 NAT 后：无公网 IPv4，**也无公网 IPv6**
@@ -279,6 +281,64 @@ sc start OpsHubAgent
 **排查口径**：先看 `agent.log` 有没有 `agent 退出` / 重连记录；多台同时断线是 hub 侧
 （nginx/容器重启），单台反复断才是本地网络或安全软件。**不要看到 360 就往杀软上归因**，
 先用 `0xC0000142` 和日志区分。
+
+### 8.3 Windows 7 / Server 2008 R2：agent 必须用 Go 1.20.14 构建
+
+**现象**：`install` 命令返回成功、服务创建成功，但 `sc query` 不是 RUNNING；
+手动执行 `ops-agent.exe version` 没有任何输出，进程直接退出。同一台机器换回 0.1.22
+（Go 1.20.14 构建）就正常。`隆化县职教中心`（Windows Server 2008 HPC SP1，6.1.7601）实测。
+
+**原因**：0.1.23+ 的发布产物改用 Go 1.24 构建。Go 1.21+ 运行时依赖
+`bcryptprimitives.dll!ProcessPrng`，Win7 / Server 2008 R2 没有这个导出，进程在进入
+`main` 之前就挂了——不是配置、权限、杀软或安装逻辑的问题。
+`go version -m ops-agent.exe` 第一行能看到 `go1.24.0`，`strings` 里能找到
+`bcryptprimitives.dll`。
+
+**修法**：Windows 产物固定用 Go 1.20.14 构建，Linux 可用当前 Go。
+`scripts/build-agent.sh` 已强制 `GOTOOLCHAIN=go1.20.14` 并在构建后自检；
+`scripts/package-agent.sh` 打包前再拦一次含 `bcryptprimitives.dll` 的产物。
+
+**验证**：
+
+```bash
+go version -m dist/agent/ops-agent-windows-amd64.exe   # 第一行必须是 go1.20.14
+```
+
+到客户端执行 `ops-agent.exe version`，应输出 `ops-hub-agent 0.1.28 (windows/amd64)`。
+
+**同机并行测试**：`install --service-name OpsHubAgentTest` 可另装一个服务；配置里用
+不同的 `spoolDir`，先 `reset-id` 生成独立 clientId，避免顶掉正在排障的旧 agent。
+
+### 8.4 远程升级失败回滚（0.1.28 起）
+
+**现象**：旧版点「升级」后，新二进制在目标系统上起不来，服务停掉、agent 永久失联。
+
+**关键实测**：SCM 的失败恢复动作对「服务启动失败」**不触发**。在隆化 Server 2008 R2
+上用 `sc failure ... actions= run/0` 配置恢复命令，服务启动返回 1053 后恢复命令没有执行
+（`RECOVERY_NOT_FIRED`）。所以不能靠 SCM 回滚，必须用独立看门狗。
+
+**0.1.28 起的两道保护**：
+
+1. **替换前自检**：`handleUpgrade` 下载并校验后，先执行 `ops-agent.exe.new version`；
+   起不来就直接删除 `.new`、发 `agent.upgrade.error`，旧进程原样继续跑。
+2. **独立看门狗服务**：`applyUpgrade` 在替换前把当前可用 exe 复制成
+   `ops-agent.exe.watchdog.exe`，安装并启动 `OpsHubAgentWatchdog` 服务，写状态文件。
+   新版本只有在 5 分钟内连上 hub（`hello_ack` 写 `ops-agent.exe.health`）才算健康；
+   超时未健康则看门狗停服务、把 `.bak` 还原、更新服务路径并重新启动旧服务。
+   健康则保留 `.bak` 作为人工兜底，删除看门狗服务和状态文件。
+   看门狗用 `StartAutomatic` + 状态文件，升级窗口内恰好重启也能继续判断。
+
+**注意**：看门狗逻辑在**执行升级的那个版本**里。0.1.22 / 0.1.26 收到升级请求时仍走旧逻辑，
+没有回滚；第一次升级到 0.1.28 仍然只能靠「新版本本身兼容」保证。升到 0.1.28 之后，
+后续升级才带预检和看门狗回滚。
+
+**验证**（隆化县职教中心实测）：
+
+- 假服务指向无效 exe，看门狗 30s 后还原 `.bak` 并拉起服务，日志
+  `rollback ok: restored backup and started old service`。
+- 服务 RUNNING + 新 marker 写入后，看门狗提交，日志 `upgrade healthy, commit`，
+  状态文件删除、备份保留、看门狗服务删除。
+- 过程日志在 `<agent.exe>.upgrade.log`。
 
 ---
 

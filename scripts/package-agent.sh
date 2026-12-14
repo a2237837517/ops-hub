@@ -12,6 +12,37 @@ if [ ! -f "$DIST/agent/ops-agent-windows-amd64.exe" ]; then
   "$ROOT/scripts/build-agent.sh"
 fi
 
+# 双保险：即使 dist 里已有旧产物，也不允许把 Go 1.21+ 编的 Windows 二进制打出去。
+# Go 1.21+ 依赖 bcryptprimitives.dll!ProcessPrng，Win7/Server 2008 R2 没有该导出，
+# 服务能装但起不来。详见 docs/pitfalls.md §8.3。
+GO_BIN="${GO_BIN:-/usr/local/go/bin/go}"
+command -v "$GO_BIN" >/dev/null 2>&1 || GO_BIN="go"
+check_windows_binary() {
+  local file="$1"
+  if [ ! -f "$file" ]; then
+    echo "ERROR: 缺少 Windows 产物 $file，请先运行 scripts/build-agent.sh" >&2
+    exit 1
+  fi
+  if grep -aq "bcryptprimitives.dll" "$file"; then
+    echo "ERROR: $file 含 bcryptprimitives.dll 依赖（Go 1.21+ 构建），Windows 7 / Server 2008 R2 无法启动。" >&2
+    echo "       请用 scripts/build-agent.sh 重新构建（Windows 固定 Go 1.20.14）。" >&2
+    exit 1
+  fi
+  if command -v "$GO_BIN" >/dev/null 2>&1; then
+    local got
+    got="$("$GO_BIN" version -m "$file" | awk 'NR==1 {print $2}')"
+    case "$got" in
+      go1.20*) echo "==> $file: $got" ;;
+      *)
+        echo "ERROR: $file 由 $got 构建，Windows 产物必须是 go1.20.x（Win7/Server 2008 R2 兼容）。" >&2
+        exit 1
+        ;;
+    esac
+  fi
+}
+check_windows_binary "$DIST/agent/ops-agent-windows-amd64.exe"
+check_windows_binary "$DIST/agent/ops-agent-windows-386.exe"
+
 README_WIN='Ops Hub Agent (Windows)
 =========================
 

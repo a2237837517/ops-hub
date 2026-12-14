@@ -64,6 +64,9 @@ func configureProcess(_ *exec.Cmd) {}
 
 func isServiceMode() bool { return false }
 
+// serviceName 只在 Windows 服务安装/升级时使用。
+var serviceName = "ops-hub-agent"
+
 func runService(_ string) error {
 	return fmt.Errorf("当前平台暂不支持服务模式，请直接 run")
 }
@@ -78,7 +81,7 @@ func uninstallService() error {
 
 func currentUserName() string { return "" }
 
-func applyUpgrade(_, _ string) error {
+func applyUpgrade(_, _, _ string) error {
 	return fmt.Errorf("当前平台不支持远程升级")
 }
 

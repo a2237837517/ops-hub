@@ -23,10 +23,14 @@ import (
 )
 
 const (
-	serviceName        = "OpsHubAgent"
+	defaultServiceName = "OpsHubAgent"
 	serviceDisplayName = "Ops Hub Agent"
 	serviceDescription = "Ops Hub remote operations agent (outbound WebSocket, no inbound port)"
 )
+
+// serviceName 可由 --service-name 覆盖，用于同一台机器并行安装测试实例，
+// 避免测试实例顶掉正在排障的旧服务。
+var serviceName = defaultServiceName
 
 func defaultSpoolDir() string {
 	if programData := os.Getenv("ProgramData"); programData != "" {
@@ -219,15 +223,19 @@ func installService(configPath string) error {
 		existing.Close()
 		return fmt.Errorf("服务 %s 已存在，请先 uninstall", serviceName)
 	}
+	displayName := serviceDisplayName
+	if serviceName != defaultServiceName {
+		displayName = fmt.Sprintf("%s (%s)", serviceDisplayName, serviceName)
+	}
 	service, err := manager.CreateService(
 		serviceName,
 		exe,
 		mgr.Config{
-			DisplayName: serviceDisplayName,
+			DisplayName: displayName,
 			Description: serviceDescription,
 			StartType:   mgr.StartAutomatic,
 		},
-		"run", "--config", absConfig,
+		"run", "--config", absConfig, "--service-name", serviceName,
 	)
 	if err != nil {
 		return fmt.Errorf("创建服务失败: %w", err)
@@ -303,36 +311,56 @@ func uninstallService() error {
 //  1. 把当前 exe 改名成 .bak，再把 .new 改名成正式名（Windows 允许重命名运行中的映像）；
 //  2. 更新服务配置指向新 exe；
 //  3. 本进程返回后由 SCM 拉起（服务模式下 Execute 正常返回 → SCM 启动服务）。
-func applyUpgrade(exePath, newPath string) error {
+func applyUpgrade(exePath, newPath, newVersion string) error {
 	backup := exePath + ".bak"
+	marker := exePath + ".health"
 
-	// 先删旧的 .bak：改名不会覆盖已存在的目标。
+	// 清掉上一次升级留下的 marker / 备份，避免看门狗把旧标记当成新版本健康。
+	_ = os.Remove(marker)
 	_ = os.Remove(backup)
+
+	if isServiceMode() {
+		// 看门狗必须在动二进制之前起来。它运行的是当前这份可用版本，
+		// 新版本起不来时由它还原 .bak 并拉起旧服务。
+		if err := installUpgradeWatchdog(exePath, backup, marker, serviceName, newVersion); err != nil {
+			return fmt.Errorf("安装升级看门狗失败，已取消升级: %w", err)
+		}
+	}
 
 	// 当前进程正在执行的映像不能删除或覆盖，但可以改名。
 	if err := os.Rename(exePath, backup); err != nil {
+		if isServiceMode() {
+			removeUpgradeWatchdog(exePath)
+		}
 		return fmt.Errorf("重命名当前程序失败: %w", err)
 	}
 	if err := os.Rename(newPath, exePath); err != nil {
 		// 顶不上去必须把自己挪回来，否则机器上就没有可执行文件了。
 		_ = os.Rename(backup, exePath)
+		if isServiceMode() {
+			removeUpgradeWatchdog(exePath)
+		}
 		return fmt.Errorf("替换新程序失败: %w", err)
 	}
 
 	if isServiceMode() {
 		// 只更新配置，不在这里 Start：当前进程还没退出，SCM 会把它当成已在运行。
+		// 服务路径本来指向同一个 exe；这里失败也不阻断升级，由看门狗按健康状态决定是否回滚。
 		if err := updateServiceBinaryPath(exePath); err != nil {
-			return fmt.Errorf("更新服务配置失败: %w", err)
+			writeUpgradeLog(exePath, "update service binary path failed: "+err.Error())
 		}
 		return nil
 	}
 
 	// 前台模式：按原命令行重新拉起一个新进程，然后让当前进程退出。
+	// 新进程拉不起来就立刻把自己换回去。
 	args := append([]string{"run"}, os.Args[2:]...)
 	cmd := exec.Command(exePath, args...)
 	cmd.Dir = filepath.Dir(exePath)
 	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("重新启动 agent 失败: %w", err)
+		_ = os.Rename(exePath, exePath+".failed")
+		_ = os.Rename(backup, exePath)
+		return fmt.Errorf("重新启动 agent 失败，已回滚: %w", err)
 	}
 	return nil
 }
@@ -340,13 +368,17 @@ func applyUpgrade(exePath, newPath string) error {
 // updateServiceBinaryPath 只改服务指向的可执行文件路径，不启动服务。
 // 服务重启由 SCM 在进程退出后完成。
 func updateServiceBinaryPath(exePath string) error {
+	return updateServiceBinaryPathFor(serviceName, exePath)
+}
+
+func updateServiceBinaryPathFor(name, exePath string) error {
 	manager, err := mgr.Connect()
 	if err != nil {
 		return fmt.Errorf("连接服务管理器失败: %w", err)
 	}
 	defer manager.Disconnect()
 
-	service, err := manager.OpenService(serviceName)
+	service, err := manager.OpenService(name)
 	if err != nil {
 		return fmt.Errorf("打开服务失败: %w", err)
 	}

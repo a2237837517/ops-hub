@@ -466,7 +466,7 @@ function createMcpServer({ config, gateway, jobs, files, store, logger }) {
     {
       title: '升级客户端 Agent',
       description:
-        '让在线客户端下载、校验并安装最新 Agent 版本，随后自动重启服务。校验版本确实变化后才算成功：升级靠 cmd 跑替换脚本，客户端 shell 起不来时会静默失败。',
+        '让在线客户端下载、校验并安装最新 Agent，随后自动重启服务。0.1.28+ 升级前会先运行新二进制的 version 自检，并用独立看门狗服务在 5 分钟内未恢复健康时自动还原 .bak；更早版本首次升级仍走旧替换逻辑。校验版本确实变化后才算成功。',
       inputSchema: {
         clientId: z.string().describe('客户端 ID 或名称'),
         verifyMs: z
@@ -520,8 +520,8 @@ function createMcpServer({ config, gateway, jobs, files, store, logger }) {
         }
 
         const hint = execProblem === '0xC0000142'
-          ? '客户端起不了子进程（0xC0000142，服务会话资源耗尽），升级脚本 ops-agent-update.cmd 无法执行。需现场重启机器，或手动替换 ops-agent.exe.new。详见 docs/pitfalls.md §8.1。'
-          : `升级命令已下发但版本未变化（${before} → ${now || '?'}）。检查客户端 ${execProblem ? `执行探测：${execProblem}` : '磁盘上的 ops-agent.exe.new 是否被占用'}。`;
+          ? '客户端起不了子进程（0xC0000142，服务会话资源耗尽）：0.1.25 及更早版本的升级脚本无法执行；0.1.28+ 会在替换前自检并保持旧版本。需现场重启机器，或手动替换 .new。详见 docs/pitfalls.md §8.1。'
+          : `升级命令已下发但版本未变化（${before} → ${now || '?'}）。0.1.28+ 若新版本 5 分钟内未恢复健康，看门狗会自动还原 .bak；查看客户端 <ops-agent.exe>.upgrade.log 确认是 preflight 取消还是 rollback。${execProblem ? `执行探测：${execProblem}` : ''}`;
 
         return textResult({
           success: true,
