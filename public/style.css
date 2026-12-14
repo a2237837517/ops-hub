@@ -461,6 +461,9 @@ td.command { max-width: 420px; overflow: hidden; text-overflow: ellipsis; }
   line-height: 1.2;
 }
 .icon-btn:hover { color: var(--accent); border-color: var(--accent); }
+.icon-btn:disabled { opacity: 0.55; cursor: default; }
+.icon-btn.spinning { color: var(--accent); border-color: var(--accent); animation: icon-spin 0.9s linear infinite; }
+@keyframes icon-spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
 .client-info-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));

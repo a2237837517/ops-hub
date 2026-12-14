@@ -7,6 +7,8 @@
     socks5User: '',
     tunnelMode: 'forward',
     selected: null,
+    // 每次切换客户端 +1，异步响应回来时对不上就丢弃，避免快速点击时旧请求覆盖新选择
+    selectSeq: 0,
     view: 'clients',
     currentJob: null,
     jobOffset: 0,
@@ -1105,7 +1107,13 @@
 
   async function loadClients() {
     const data = await api('/api/clients');
-    state.clients = data.clients || [];
+    // 列表接口不带 info；按 id 合并旧数据，保留点开时拉到的系统信息，
+    // 下次点同一台可以直接显示，不用再等详情接口。
+    const previous = new Map(state.clients.map((client) => [client.id, client]));
+    state.clients = (data.clients || []).map((client) => {
+      const old = previous.get(client.id);
+      return old?.info ? { ...old, ...client } : client;
+    });
     renderClients();
     $('hub-status').textContent = `在线 ${state.clients.filter((c) => c.status === 'online').length} / 共 ${state.clients.length}`;
     if (!state.selected && state.clients.length && !['downloads', 'revoked'].includes(state.view)) {
@@ -1324,16 +1332,53 @@
       : '');
   }
 
-  async function refreshClientInfo() {
-    if (!state.selected) return;
-    const data = await api(`/api/clients/${encodeURIComponent(state.selected.id)}?refresh=1`);
-    state.selected = data.client;
-    $('client-name').textContent = state.selected.displayName || state.selected.name || state.selected.hostname || state.selected.id;
+  // 把详情合并回列表缓存：列表接口不返回 info，保留已拉到的详情，
+  // 下次点击同一台可以直接点亮，不用再等接口。
+  function mergeClient(client) {
+    if (!client?.id) return;
+    const index = state.clients.findIndex((item) => item.id === client.id);
+    if (index >= 0) state.clients[index] = { ...state.clients[index], ...client };
+    if (state.selected?.id === client.id) state.selected = { ...state.selected, ...client };
+  }
+
+  // 只重画客户端头和系统信息卡，不动左侧列表
+  function paintSelectedClient() {
+    const client = state.selected;
+    if (!client) return;
+    $('client-name').textContent = client.displayName || client.name || client.hostname || client.id;
     renderClientMeta();
+    const badge = $('client-badge');
+    badge.textContent = client.status || '';
+    badge.className = `badge ${client.status || ''}`;
     renderClientInfo();
     renderVersionBadge();
     renderDiskChips();
-    renderClients();
+  }
+
+  // 切换选中项只改 class，不重建整个列表：
+  // 重建会让点击目标瞬间消失，快速连点时后面的点击会落空。
+  function markActiveClient() {
+    for (const item of clientList.querySelectorAll('.client-item')) {
+      item.classList.toggle('active', item.dataset.id === state.selected?.id);
+    }
+  }
+
+  // 向 agent 拉一次最新系统信息（refresh=1 通常要 1~2 秒）。
+  // options.silent 用于后台刷新；options.seq 用于丢弃切换客户端之后才回来的响应。
+  async function refreshClientInfo(options = {}) {
+    const client = state.selected;
+    if (!client) return;
+    const clientId = client.id;
+    const seq = options.seq ?? state.selectSeq;
+    try {
+      const data = await api(`/api/clients/${encodeURIComponent(clientId)}?refresh=1`);
+      if (seq !== state.selectSeq || state.selected?.id !== clientId) return;
+      mergeClient(data.client);
+      paintSelectedClient();
+    } catch (error) {
+      if (options.silent) return;
+      throw error;
+    }
   }
 
   async function renameClient() {
@@ -1353,10 +1398,11 @@
         body: JSON.stringify({ name: name.trim() }),
       });
       state.selected = data.client;
-      $('client-name').textContent = state.selected.displayName || state.selected.name || state.selected.id;
+      mergeClient(data.client);
+      paintSelectedClient();
       await loadClients();
-      renderClientInfo();
-      renderClients();
+      paintSelectedClient();
+      markActiveClient();
     } catch (error) {
       alert(`重命名失败: ${error.message}`);
     }
@@ -1464,8 +1510,13 @@
   }
 
   async function selectClient(id) {
-    const data = await api(`/api/clients/${encodeURIComponent(id)}?refresh=1`);
-    state.selected = data.client;
+    const cached = state.clients.find((item) => item.id === id);
+    if (!cached) return;
+    const seq = ++state.selectSeq;
+
+    // 1) 先用列表缓存立即点亮，点击反馈不等接口。
+    //    原来的写法先 await refresh=1（实测 1.9s），点完整界面才动，所以显得卡。
+    state.selected = cached;
     state.view = 'client';
     state.currentJob = null;
     state.jobOffset = 0;
@@ -1482,15 +1533,9 @@
     // 以前就是这里漏了新加的 proxy-view / settings-view，导致两个视图叠在一起。
     switchView('client-view');
     setActiveNav('clients');
-    $('client-name').textContent = state.selected.displayName || state.selected.name || state.selected.hostname || state.selected.id;
-    renderClientMeta();
-    const badge = $('client-badge');
-    badge.textContent = state.selected.status;
-    badge.className = `badge ${state.selected.status}`;
-    renderClientInfo();
-    renderVersionBadge();
-    renderDiskChips();
-    $('file-path').value = isWindows(state.selected) ? 'C:\\' : '/';
+    paintSelectedClient();
+    markActiveClient();
+    $('file-path').value = isWindows(cached) ? 'C:\\' : '/';
     state.filePath = $('file-path').value;
     state.selectedFile = null;
     $('file-selected').textContent = '未选择文件';
@@ -1499,9 +1544,30 @@
     $('file-download-btn').disabled = true;
     $('file-delete-btn').disabled = true;
     setFileStatus('上传/下载/删除都在左侧；点击文件行可预览文本');
-    renderClients();
-    await Promise.all([loadJobs(), loadAudit()]);
-    setTimeout(focusTerminal, 50);
+
+    // 2) 详情、任务、审计并行拉；详情不带 refresh，读 hub 内存，通常 ~100ms。
+    const tasks = Promise.all([
+      api(`/api/clients/${encodeURIComponent(id)}`)
+        .then((data) => {
+          if (seq !== state.selectSeq) return;
+          mergeClient(data.client);
+          paintSelectedClient();
+        })
+        .catch((error) => {
+          if (seq === state.selectSeq) setTerminalStatus(`读取客户端信息失败: ${error.message}`);
+        }),
+      loadJobs(),
+      loadAudit(),
+    ]);
+
+    // 3) 后台再向 agent 补一次最新系统信息，不阻塞交互；
+    //    快速连点只刷新最后停留的那台。
+    setTimeout(() => {
+      if (seq === state.selectSeq) refreshClientInfo({ seq, silent: true }).catch(() => {});
+    }, 250);
+
+    await tasks;
+    if (seq === state.selectSeq) setTimeout(focusTerminal, 50);
   }
 
   function isWindows(client) {
@@ -1575,7 +1641,19 @@
   for (const btn of document.querySelectorAll('[data-test-latency]')) {
     btn.addEventListener('click', () => measureAllLatency(btn));
   }
-  $('refresh-client-btn').addEventListener('click', () => refreshClientInfo().catch((e) => alert(e.message)));
+  $('refresh-client-btn').addEventListener('click', () => {
+    const button = $('refresh-client-btn');
+    if (button.disabled) return;
+    // 手动刷新要等 agent 往返（1~2s），给个转圈反馈，期间禁止重复点
+    button.disabled = true;
+    button.classList.add('spinning');
+    refreshClientInfo()
+      .catch((error) => alert(error.message))
+      .finally(() => {
+        button.disabled = false;
+        button.classList.remove('spinning');
+      });
+  });
   $('rename-client-btn').addEventListener('click', () => renameClient());
   $('delete-client-btn').addEventListener('click', async () => {
     if (!state.selected) return;
@@ -2425,8 +2503,11 @@
   });
 
   async function loadJobs() {
-    if (!state.selected) return;
-    const data = await api(`/api/clients/${encodeURIComponent(state.selected.id)}/jobs`);
+    const clientId = state.selected?.id;
+    if (!clientId) return;
+    const data = await api(`/api/clients/${encodeURIComponent(clientId)}/jobs`);
+    // 请求期间切了客户端就丢弃，避免把上一台的任务画到当前这台
+    if (state.selected?.id !== clientId) return;
     const jobs = data.jobs || [];
     jobsBody.innerHTML = jobs.length
       ? jobs
@@ -2456,9 +2537,11 @@
   }
 
   async function loadAudit() {
-    if (!state.selected) return;
+    const clientId = state.selected?.id;
+    if (!clientId) return;
     const data = await api('/api/audit?limit=200');
-    const lines = (data.audit || []).filter((item) => !item.clientId || item.clientId === state.selected.id);
+    if (state.selected?.id !== clientId) return;
+    const lines = (data.audit || []).filter((item) => !item.clientId || item.clientId === clientId);
     $('audit-output').textContent = lines.map((item) => JSON.stringify(item)).join('\n');
   }
 

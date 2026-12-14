@@ -617,7 +617,9 @@ export async function startHub(config) {
     if (!agent) return res.status(404).json({ success: false, message: 'client not found' });
     if (req.query.refresh === '1' && gateway.isOnline(agent.id)) {
       try {
-        const info = await files.clientInfo(agent.id);
+        // 和 agent 上线时保持一致，只取页面用到的部分。
+        // 不带 include 会让 agent 跑 PowerShell 探测 caps（冷启动 1~2 秒），点击切换会更卡。
+        const info = await files.clientInfo(agent.id, { include: ['disks', 'network', 'cpu'] });
         store.updateAgent(agent.id, { info });
       } catch (error) {
         logger.warn(`刷新 ${agent.id} 信息失败: ${error.message}`);
