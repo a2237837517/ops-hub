@@ -361,6 +361,28 @@ go version -m dist/agent/ops-agent-windows-amd64.exe   # 第一行必须是 go1.
    以及有没有手工隐藏主视图的代码。改完跑 `npm test`。
 5. 前端资源用 `?v=` 缓存戳，`app.js` 和 `style.css` 版本号要一致，否则改完浏览器还读旧文件。
 
+### 9.1 切换客户端卡顿（点击后 1~2 秒才高亮）
+
+**现象**：点左侧客户端，界面要等 1~2 秒才切换，期间没有选中反馈；快速连点还会串台。
+
+**原因**：`selectClient()` 先 `await /api/clients/:id?refresh=1`，该接口会向 agent 发
+`client.info`。不传 `include` 时 agent 会顺带跑 PowerShell 探测 `caps`
+（冷启动 1~2 秒），页面在这段时间里什么都不画。
+
+**修法**：
+
+- 先用 `/api/clients` 的列表缓存设置 `state.selected`、调 `markActiveClient()` 点亮，
+  详情、任务、审计并行拉；`refresh=1` 放到后台，不阻塞点击。
+- 用 `state.selectSeq` 丢弃过期响应：切走之后才回来的详情/任务/refresh 一律不画。
+- 服务端 `GET /api/clients/:id?refresh=1` 改成
+  `clientInfo(agent.id, { include: ['disks', 'network', 'cpu'] })`，和 agent 上线时的
+  拉取范围一致，不再触发 caps 的 PowerShell 探测。
+- 有测试兜底：`tests/client-switch.test.js` 检查 `selectClient` 不同步等 `refresh=1`、
+  快速切换有 seq 防护。改完跑 `npm test`。
+
+**验证**：点击到高亮/标题变化 2~3ms，详情 ~40ms；隆化 `refresh=1` 从 1.9s 降到
+0.35~1.1s，且已不阻塞界面。
+
 ---
 
 ## 10. ops-hub 侧安全红线
