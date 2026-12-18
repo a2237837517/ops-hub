@@ -160,7 +160,8 @@ export async function startHub(config) {
     const yaml = buildClashSubscriptionYaml({ clients, socks5: config.socks5 });
     res.set('Content-Type', 'text/yaml; charset=utf-8');
     res.set('Cache-Control', 'no-store');
-    res.set('Content-Disposition', 'attachment; filename="ops-hub-clash.yaml"');
+    // Clash Verge 用 Content-Disposition 的 filename 作为配置名；中文必须按 RFC 5987 编码。
+    res.set('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent('校园安装')}`);
     res.send(yaml);
     const forwarded = String(req.get('x-real-ip') || req.get('x-forwarded-for') || '').split(',')[0].trim();
     store.audit('socks5.subscription.fetch', {
@@ -659,6 +660,8 @@ export async function startHub(config) {
       caFile: '',
       proxy: '',
       heartbeatIntervalSec: 15,
+      allowPublicTargets: true,
+      disableRemoteUpgrade: false,
     };
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
     res.setHeader('Content-Disposition', `attachment; filename="ops-agent-${os}-config.json"`);

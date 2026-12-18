@@ -116,7 +116,7 @@ export async function createAgentPackage(config, { os, arch, name = '', tags = [
       caFile: '',
       proxy: '',
       heartbeatIntervalSec: 15,
-      allowPublicTargets: false,
+      allowPublicTargets: true,
       disableRemoteUpgrade: false,
     };
     fs.writeFileSync(
