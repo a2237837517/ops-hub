@@ -826,6 +826,20 @@
     stateEl.className = `badge ${enabled ? 'online' : ''}`;
     $('mode1-endpoint').textContent = enabled ? `${host}:${port}` : `${host}:${port}（未启动）`;
 
+    // Clash Verge 订阅地址：相对当前面板路径拼接，兼容 /ops/ 反代前缀
+    const subPath = info.subscriptionPath || (info.subscriptionToken ? `sub/${info.subscriptionToken}/clash.yaml` : '');
+    const subInput = $('proxy-sub-url');
+    if (subInput) {
+      subInput.value = subPath ? apiUrl(subPath) : '';
+      subInput.title = subInput.value;
+    }
+    const subHint = $('proxy-sub-hint');
+    if (subHint) {
+      subHint.textContent = enabled
+        ? 'Clash Verge：配置 → 新建 → 从 URL 导入，粘贴此地址；仅包含本表已开启的在线客户端。地址含随机 token，请勿外传。'
+        : '服务未启动，Clash 拉取会失败；先点上方「启动服务」。';
+    }
+
     const svcBtn = $('proxy-svc-toggle');
     svcBtn.textContent = enabled ? '停止服务' : '启动服务';
     svcBtn.className = enabled ? 'ghost danger' : 'primary-btn';
@@ -941,6 +955,23 @@
     if (!ok) return;
     try {
       await api('/api/socks5/token', { method: 'POST' });
+      await loadProxyOverview();
+    } catch (error) {
+      alert(`重置失败: ${error.message}`);
+    }
+  }
+
+  async function rotateSubscriptionToken() {
+    const ok = await openDialog({
+      title: '重置订阅地址',
+      message: '重置后旧订阅地址立即失效，Clash Verge 里需要重新导入新地址。代理密码不受影响。确认？',
+      confirmText: '重置',
+      danger: true,
+      icon: '🔗',
+    });
+    if (!ok) return;
+    try {
+      await api('/api/socks5/subscription-token', { method: 'POST' });
       await loadProxyOverview();
     } catch (error) {
       alert(`重置失败: ${error.message}`);
@@ -1629,6 +1660,19 @@
   // 代理管理：服务启停 / 密码 / 批量
   $('proxy-svc-toggle').addEventListener('click', toggleSocks5Service);
   $('proxy-rotate-token').addEventListener('click', rotateSocks5Token);
+  $('proxy-sub-rotate').addEventListener('click', rotateSubscriptionToken);
+  $('proxy-sub-url').addEventListener('focus', (event) => event.target.select());
+  $('proxy-sub-url').addEventListener('click', (event) => event.target.select());
+  $('proxy-sub-copy').addEventListener('click', async () => {
+    const url = $('proxy-sub-url').value;
+    if (!url) return;
+    const btn = $('proxy-sub-copy');
+    const ok = await copyText(url);
+    if (!ok) return;
+    const prev = btn.textContent;
+    btn.textContent = '已复制订阅地址';
+    setTimeout(() => { btn.textContent = prev; }, 1800);
+  });
   $('proxy-conn-refresh').addEventListener('click', () => loadProxyConnections());
   for (const btn of document.querySelectorAll('[data-bulk-mode]')) {
     btn.addEventListener('click', () => {

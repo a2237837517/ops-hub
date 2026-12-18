@@ -955,6 +955,24 @@ td.command { max-width: 420px; overflow: hidden; text-overflow: ellipsis; }
 .proxy-mode-head h3 { margin: 0 0 6px; font-size: 15px; font-weight: 600; }
 .proxy-mode-head .small-text { display: block; line-height: 1.65; }
 
+/* 中央 SOCKS5 的 Clash Verge 订阅地址 */
+.proxy-sub-bar {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  flex-wrap: wrap;
+  border: 1px solid var(--border); border-radius: 10px;
+  padding: 12px 14px; margin-bottom: 14px;
+  background: rgba(63,182,255,.06);
+}
+.proxy-sub-main { flex: 1 1 420px; min-width: 0; display: flex; flex-direction: column; gap: 6px; }
+.proxy-sub-title { font-weight: 600; font-size: 13px; }
+.proxy-sub-url {
+  width: 100%; padding: 7px 10px; border-radius: 6px;
+  background: var(--panel); border: 1px solid var(--border); color: var(--text);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px; cursor: text;
+}
+.proxy-sub-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+
 /* 活跃连接明细 */
 .proxy-conn-block { margin-top: 22px; }
 .proxy-conn-block .proxy-mode-head { display: flex; align-items: baseline; gap: 10px; }

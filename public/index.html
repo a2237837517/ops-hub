@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Ops Hub</title>
-  <link rel="stylesheet" href="style.css?v=20261214a" />
+  <link rel="stylesheet" href="style.css?v=20261218a" />
 </head>
 <body>
   <div id="login" class="login hidden">
@@ -152,6 +152,17 @@
                 连 <code id="mode1-endpoint">-</code>。需要阿里云安全组放行端口。
                 适合任意设备临时用，明文传输，靠密码保护。
               </span>
+            </div>
+            <div class="proxy-sub-bar">
+              <div class="proxy-sub-main">
+                <div class="proxy-sub-title">Clash Verge 订阅地址</div>
+                <input id="proxy-sub-url" class="proxy-sub-url" type="text" readonly spellcheck="false" placeholder="加载中..." />
+                <div id="proxy-sub-hint" class="muted small-text"></div>
+              </div>
+              <div class="proxy-sub-actions">
+                <button id="proxy-sub-copy" class="primary-btn">复制订阅地址</button>
+                <button id="proxy-sub-rotate" class="ghost" title="重置后旧订阅地址立即失效">重置订阅</button>
+              </div>
             </div>
             <div class="table-wrap proxy-table-wrap">
               <table class="proxy-table">
@@ -423,6 +434,6 @@
     </div>
   </div>
 
-  <script src="app.js?v=20261214a"></script>
+  <script src="app.js?v=20261218a"></script>
 </body>
 </html>

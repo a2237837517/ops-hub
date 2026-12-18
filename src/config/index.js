@@ -26,6 +26,8 @@ const DEFAULTS = {
     host: '0.0.0.0',
     port: 1080,
     token: '',
+    // Clash Verge 订阅地址里的独立随机 token，重置后旧订阅地址立即失效。
+    subscriptionToken: '',
     publicHost: '',
     maxStreamsPerClient: -1,
     idleTimeoutSec: 1800,
