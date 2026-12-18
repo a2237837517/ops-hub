@@ -161,6 +161,10 @@ export async function startHub(config) {
       id: agent.id,
       name: regionLabels[index] || '未知地区',
       hostname: agent.hostname || '',
+      // 备注为「仲星」的客户端是海外出口，订阅规则里单独放进 OPS-HUB-OVERSEAS 组。
+      overseas:
+        String(agent.displayName || '').trim() === '仲星' ||
+        String(agent.name || '').trim() === '仲星',
     }));
     const yaml = buildClashSubscriptionYaml({ clients, socks5: config.socks5 });
     res.set('Content-Type', 'text/yaml; charset=utf-8');
