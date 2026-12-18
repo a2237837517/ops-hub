@@ -174,6 +174,10 @@ test('中央 SOCKS5 订阅地址需要 token，支持重置，只包含在线且
   assert.equal(subRes.status, 200);
   assert.match(subRes.headers.get('content-type') || '', /text\/yaml/);
   assert.equal(subRes.headers.get('cache-control'), 'no-store');
+  assert.equal(
+    subRes.headers.get('content-disposition'),
+    "attachment; filename*=UTF-8''%E6%A0%A1%E5%9B%AD%E5%AE%89%E8%A3%85",
+  );
   const yaml = await subRes.text();
   assert.match(yaml, /username: "agent-a"/);
   assert.match(yaml, /username: "agent-b"/);
