@@ -68,7 +68,7 @@ test('订阅 YAML 包含 Clash Verge 需要的 proxies / proxy-groups / rules，
     clients: [
       { id: 'client-a', name: '机房 "A": 1' },
       { id: 'client-b', name: '机房 "A": 1' },
-      { id: 'client-c', name: 'normal' },
+      { id: 'client-c', name: 'normal', overseas: true },
     ],
     now: new Date('2026-12-18T00:00:00Z'),
   });
@@ -85,18 +85,29 @@ test('订阅 YAML 包含 Clash Verge 需要的 proxies / proxy-groups / rules，
   assert.match(yaml, /password: "pass\\"word"/);
   assert.match(yaml, /udp: false/);
   assert.match(yaml, /type: url-test/);
-  assert.match(yaml, /- "MATCH,OPS-HUB"/);
+  const overseasStart = yaml.indexOf('  - name: "OPS-HUB-OVERSEAS"');
+  assert.ok(overseasStart > 0);
+  const rulesStart = yaml.indexOf('\nrules:');
+  const overseasGroup = yaml.slice(overseasStart, rulesStart);
+  assert.match(overseasGroup, /proxies:\n      - "normal"\n      - "OPS-HUB"\n      - "DIRECT"/);
+  assert.match(yaml, /  - "DOMAIN-SUFFIX,google\.com,OPS-HUB-OVERSEAS"/);
+  assert.match(yaml, /  - "DOMAIN-SUFFIX,x\.com,OPS-HUB-OVERSEAS"/);
+  assert.match(yaml, /  - "DOMAIN-SUFFIX,telegram\.org,OPS-HUB-OVERSEAS"/);
+  assert.match(yaml, /  - "GEOIP,CN,OPS-HUB"/);
+  assert.match(yaml, /  - "MATCH,OPS-HUB-OVERSEAS"/);
   // 3 个节点 + 1 个 url-test 组引用，每个节点名只出现在 proxies 和组里
   assert.equal((yaml.match(/type: socks5/g) || []).length, 3);
 });
 
-test('订阅 YAML 没有可用客户端时仍然合法，仅保留 DIRECT 组', () => {
+test('订阅 YAML 没有可用客户端时仍然合法，仅保留 DIRECT/OPS-HUB 兜底', () => {
   const yaml = buildClashSubscriptionYaml({
     socks5: { publicHost: '203.0.113.10', port: 10010, token: 'pass' },
     clients: [],
   });
   assert.match(yaml, /^proxies: \[\]$/m);
   assert.match(yaml, /- "DIRECT"/);
+  assert.match(yaml, /  - name: "OPS-HUB-OVERSEAS"\n    type: select\n    proxies:\n      - "OPS-HUB"\n      - "DIRECT"\n/);
+  assert.match(yaml, /  - "MATCH,OPS-HUB-OVERSEAS"/);
   assert.doesNotMatch(yaml, /type: socks5/);
 });
 

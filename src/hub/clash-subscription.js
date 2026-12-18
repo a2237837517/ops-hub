@@ -30,11 +30,12 @@ export function buildClashSubscriptionYaml({ clients, socks5, now = new Date() }
   const host = String(socks5?.publicHost || socks5?.host || '').trim();
   const port = Number(socks5?.port) || 1080;
   const password = String(socks5?.token || '');
-  const usedNames = new Set(['OPS-HUB', 'OPS-HUB-AUTO', 'DIRECT']);
+  const usedNames = new Set(['OPS-HUB', 'OPS-HUB-AUTO', 'OPS-HUB-OVERSEAS', 'DIRECT']);
   const nodes = (Array.isArray(clients) ? clients : []).map((client) => ({
     name: uniqueNodeName(client, usedNames),
     client,
   }));
+  const overseasNodes = nodes.filter(({ client }) => client.overseas);
 
   const lines = [];
   lines.push('# Ops Hub Clash subscription');
@@ -81,8 +82,36 @@ export function buildClashSubscriptionYaml({ clients, socks5, now = new Date() }
     for (const { name } of nodes) lines.push(`      - ${yamlQuote(name)}`);
   }
 
+  lines.push(`  - name: ${yamlQuote('OPS-HUB-OVERSEAS')}`);
+  lines.push('    type: select');
+  lines.push('    proxies:');
+  for (const { name } of overseasNodes) lines.push(`      - ${yamlQuote(name)}`);
+  lines.push(`      - ${yamlQuote('OPS-HUB')}`);
+  lines.push(`      - ${yamlQuote('DIRECT')}`);
+
   lines.push('rules:');
-  lines.push(`  - ${yamlQuote('MATCH,OPS-HUB')}`);
+  const overseasDomains = [
+    // Google / YouTube
+    'google.com', 'googleapis.com', 'gstatic.com', 'googleusercontent.com', 'googlevideo.com',
+    'youtube.com', 'youtu.be', 'ytimg.com', 'ggpht.com', 'gmail.com', 'googlemail.com',
+    'google.co.jp', 'google.com.hk', 'google.com.tw', 'google.com.sg', 'google.co.uk', 'google.com.au',
+    // X / Twitter
+    'x.com', 'twitter.com', 'twimg.com', 't.co',
+    // Telegram
+    'telegram.org', 'telegram.me', 't.me', 'telegra.ph', 'telesco.pe', 'tdesktop.com',
+  ];
+  for (const domain of overseasDomains) {
+    lines.push(`  - ${yamlQuote(`DOMAIN-SUFFIX,${domain},OPS-HUB-OVERSEAS`)}`);
+  }
+  // 内网目标保持原路由（走 OPS-HUB），避免落到海外的 MATCH 分支。
+  for (const cidr of ['10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '100.64.0.0/10', '127.0.0.0/8']) {
+    lines.push(`  - ${yamlQuote(`IP-CIDR,${cidr},OPS-HUB,no-resolve`)}`);
+  }
+  for (const cidr of ['::1/128', 'fc00::/7', 'fe80::/10']) {
+    lines.push(`  - ${yamlQuote(`IP-CIDR6,${cidr},OPS-HUB,no-resolve`)}`);
+  }
+  lines.push(`  - ${yamlQuote('GEOIP,CN,OPS-HUB')}`);
+  lines.push(`  - ${yamlQuote('MATCH,OPS-HUB-OVERSEAS')}`);
   lines.push('');
   return lines.join('\n');
 }
