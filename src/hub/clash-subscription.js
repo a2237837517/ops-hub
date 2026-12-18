@@ -13,14 +13,9 @@ function uniqueNodeName(agent, used) {
       .trim() || 'client';
   let name = base;
   if (used.has(name)) {
-    const id = String(agent.id || '');
-    const suffix = (id.length <= 16 ? id : id.slice(-6)) || String(used.size + 1);
-    name = `${base} (${suffix})`;
     let index = 2;
-    while (used.has(name)) {
-      name = `${base} (${suffix}-${index})`;
-      index += 1;
-    }
+    while (used.has(`${base} ${index}`)) index += 1;
+    name = `${base} ${index}`;
   }
   used.add(name);
   return name;

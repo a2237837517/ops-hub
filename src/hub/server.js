@@ -10,6 +10,7 @@ import { FileManager } from './file-manager.js';
 import { TunnelGateway } from './tunnel-gateway.js';
 import { Socks5Server } from './socks5-server.js';
 import { buildClashSubscriptionYaml, subscriptionPath } from './clash-subscription.js';
+import { createRegionResolver } from './region-resolver.js';
 import { applyRuntimeSettings, saveRuntimeSettings } from './runtime-settings.js';
 import { publicLimitFields, LIMIT_SPEC, UNLIMITED } from './limit-spec.js';
 import { loadManifest, requestUpgrade } from './upgrade.js';
@@ -134,9 +135,11 @@ export async function startHub(config) {
     return crypto.timingSafeEqual(a, b);
   };
 
+  const regionResolver = createRegionResolver();
+
   // 公开订阅地址：token 在 URL 路径里，不依赖 admin/mcp token，方便 Clash Verge 直接拉取。
   // 仅当中央 SOCKS5 服务正在监听时返回配置，避免导入后全是不可用节点。
-  const handleSubscription = (req, res) => {
+  const handleSubscription = asyncHandler(async (req, res) => {
     const expected = config.socks5.subscriptionToken || '';
     const token = String(req.params.token || '');
     if (!expected || !safeEqualText(token, expected)) {
@@ -148,15 +151,17 @@ export async function startHub(config) {
       return;
     }
     const centralAllowed = config.socks5.allowedClients;
-    const clients = store
+    const onlineAgents = store
       .listAgents()
       .filter((agent) => gateway.getConnection(agent.id))
-      .filter((agent) => !Array.isArray(centralAllowed) || centralAllowed.includes(agent.id))
-      .map((agent) => ({
-        id: agent.id,
-        name: agent.displayName || agent.name || agent.hostname || agent.id,
-        hostname: agent.hostname || '',
-      }));
+      .filter((agent) => !Array.isArray(centralAllowed) || centralAllowed.includes(agent.id));
+    // 订阅节点名只按客户端实际公网出口 IP 反查地区，不使用面板备注名。
+    const regionLabels = await regionResolver.resolveLabels(onlineAgents.map((agent) => agent.remoteAddress));
+    const clients = onlineAgents.map((agent, index) => ({
+      id: agent.id,
+      name: regionLabels[index] || '未知地区',
+      hostname: agent.hostname || '',
+    }));
     const yaml = buildClashSubscriptionYaml({ clients, socks5: config.socks5 });
     res.set('Content-Type', 'text/yaml; charset=utf-8');
     res.set('Cache-Control', 'no-store');
@@ -168,7 +173,7 @@ export async function startHub(config) {
       remoteAddress: forwarded || req.socket.remoteAddress || '',
       clients: clients.length,
     });
-  };
+  });
   app.get(['/sub/:token', '/sub/:token/clash.yaml'], handleSubscription);
 
   app.use('/api', adminAuth);
