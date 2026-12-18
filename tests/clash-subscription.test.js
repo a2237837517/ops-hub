@@ -78,7 +78,7 @@ test('订阅 YAML 包含 Clash Verge 需要的 proxies / proxy-groups / rules，
   assert.match(yaml, /^proxy-groups:$/m);
   assert.match(yaml, /^rules:$/m);
   assert.match(yaml, /name: "机房 \\"A\\": 1"/);
-  assert.match(yaml, /name: "机房 \\"A\\": 1 \(client-b\)"/);
+  assert.match(yaml, /name: "机房 \\"A\\": 1 2"/);
   assert.match(yaml, /server: "203\.0\.113\.10"/);
   assert.match(yaml, /port: 10010/);
   assert.match(yaml, /username: "client-a"/);
@@ -179,6 +179,11 @@ test('中央 SOCKS5 订阅地址需要 token，支持重置，只包含在线且
     "attachment; filename*=UTF-8''%E6%A0%A1%E5%9B%AD%E5%AE%89%E8%A3%85",
   );
   const yaml = await subRes.text();
+  // 订阅节点名不使用面板备注名，而是按出口 IP 反查地区；测试连接来自 127.0.0.1，回落为未知地区。
+  assert.doesNotMatch(yaml, /客户 A/);
+  assert.doesNotMatch(yaml, /客户 B/);
+  assert.match(yaml, /name: "未知地区"/);
+  assert.match(yaml, /name: "未知地区 2"/);
   assert.match(yaml, /username: "agent-a"/);
   assert.match(yaml, /username: "agent-b"/);
   assert.match(yaml, /password: "socks-password"/);
