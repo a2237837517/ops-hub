@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import http from 'node:http';
+import crypto from 'node:crypto';
 import { pipeline } from 'node:stream/promises';
 import express from 'express';
 import { AgentGateway } from './agent-gateway.js';
@@ -8,6 +9,7 @@ import { JobManager } from './job-manager.js';
 import { FileManager } from './file-manager.js';
 import { TunnelGateway } from './tunnel-gateway.js';
 import { Socks5Server } from './socks5-server.js';
+import { buildClashSubscriptionYaml, subscriptionPath } from './clash-subscription.js';
 import { applyRuntimeSettings, saveRuntimeSettings } from './runtime-settings.js';
 import { publicLimitFields, LIMIT_SPEC, UNLIMITED } from './limit-spec.js';
 import { loadManifest, requestUpgrade } from './upgrade.js';
@@ -20,6 +22,10 @@ import { Logger, randomId, nowIso, clamp, randomToken } from '../utils.js';
 
 export async function startHub(config) {
   applyRuntimeSettings(config);
+  if (config.socks5?.enabled && !config.socks5.subscriptionToken) {
+    config.socks5.subscriptionToken = randomToken(32);
+    saveRuntimeSettings(config);
+  }
   const logger = new Logger({
     level: config.hub.logLevel,
     file: path.join(config.hub.dataDir, 'logs', 'hub.log'),
@@ -120,6 +126,49 @@ export async function startHub(config) {
       time: nowIso(),
     });
   });
+
+  const safeEqualText = (left, right) => {
+    const a = Buffer.from(String(left || ''));
+    const b = Buffer.from(String(right || ''));
+    if (!a.length || a.length !== b.length) return false;
+    return crypto.timingSafeEqual(a, b);
+  };
+
+  // 公开订阅地址：token 在 URL 路径里，不依赖 admin/mcp token，方便 Clash Verge 直接拉取。
+  // 仅当中央 SOCKS5 服务正在监听时返回配置，避免导入后全是不可用节点。
+  const handleSubscription = (req, res) => {
+    const expected = config.socks5.subscriptionToken || '';
+    const token = String(req.params.token || '');
+    if (!expected || !safeEqualText(token, expected)) {
+      res.status(404).set('Content-Type', 'text/plain; charset=utf-8').send('not found');
+      return;
+    }
+    if (!config.socks5.enabled || !socks5.status().enabled) {
+      res.status(503).set('Content-Type', 'text/plain; charset=utf-8').send('socks5 service is disabled');
+      return;
+    }
+    const centralAllowed = config.socks5.allowedClients;
+    const clients = store
+      .listAgents()
+      .filter((agent) => gateway.getConnection(agent.id))
+      .filter((agent) => !Array.isArray(centralAllowed) || centralAllowed.includes(agent.id))
+      .map((agent) => ({
+        id: agent.id,
+        name: agent.displayName || agent.name || agent.hostname || agent.id,
+        hostname: agent.hostname || '',
+      }));
+    const yaml = buildClashSubscriptionYaml({ clients, socks5: config.socks5 });
+    res.set('Content-Type', 'text/yaml; charset=utf-8');
+    res.set('Cache-Control', 'no-store');
+    res.set('Content-Disposition', 'attachment; filename="ops-hub-clash.yaml"');
+    res.send(yaml);
+    const forwarded = String(req.get('x-real-ip') || req.get('x-forwarded-for') || '').split(',')[0].trim();
+    store.audit('socks5.subscription.fetch', {
+      remoteAddress: forwarded || req.socket.remoteAddress || '',
+      clients: clients.length,
+    });
+  };
+  app.get(['/sub/:token', '/sub/:token/clash.yaml'], handleSubscription);
 
   app.use('/api', adminAuth);
 
@@ -226,8 +275,17 @@ export async function startHub(config) {
     res.json({ success: true, ...result });
   });
 
+  const ensureSubscriptionToken = () => {
+    if (!config.socks5.subscriptionToken) {
+      config.socks5.subscriptionToken = randomToken(32);
+      saveRuntimeSettings(config);
+    }
+    return config.socks5.subscriptionToken;
+  };
+
   const socks5Info = () => {
     const st = socks5.status();
+    const subscriptionToken = ensureSubscriptionToken();
     const counts = st.streamCounts || {};
     const tunnelList = tunnels.list();
     const tunnelStreams = new Map();
@@ -245,6 +303,8 @@ export async function startHub(config) {
       ...st,
       publicHost: config.socks5.publicHost || '',
       token: config.socks5.token || '',
+      subscriptionToken,
+      subscriptionPath: subscriptionPath(subscriptionToken),
       maxStreamsPerClient: Number(config.socks5.maxStreamsPerClient) > 0 ? Number(config.socks5.maxStreamsPerClient) : -1,
       idleTimeoutSec: Number(config.socks5.idleTimeoutSec) || 1800,
       tunnels: tunnelList.length,
@@ -379,6 +439,13 @@ export async function startHub(config) {
     config.socks5.token = randomToken(32);
     saveRuntimeSettings(config);
     store.audit('socks5.token.rotate', {});
+    res.json({ success: true, socks5: socks5Info() });
+  });
+
+  app.post('/api/socks5/subscription-token', (_req, res) => {
+    config.socks5.subscriptionToken = randomToken(32);
+    saveRuntimeSettings(config);
+    store.audit('socks5.subscription.rotate', {});
     res.json({ success: true, socks5: socks5Info() });
   });
 

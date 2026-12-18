@@ -433,6 +433,29 @@ proxies:
 - Plain SOCKS5 has no TLS; use it over VPN/SSH, or keep the source IP allowlist tight
 - Settings are persisted to `data/settings.json` and survive Hub restarts
 
+### Clash Verge subscription
+
+The **代理管理** page shows a copyable **Clash Verge 订阅地址** above the
+central SOCKS5 table. In Clash Verge use **配置 → 新建 → 从 URL 导入** and
+paste the URL:
+
+```text
+https://mcp.example.com/ops/sub/<subscriptionToken>/clash.yaml
+```
+
+- The subscription contains every currently online Agent allowed in central
+  mode (`username` = `clientId`, `password` = `socks5.token`), with
+  `proxies`, `proxy-groups` (`select` + `url-test`) and `MATCH` rules.
+- `subscriptionToken` is a separate 256-bit random token stored in
+  `data/settings.json`; it is not the admin token or the SOCKS5 password.
+  Anyone with the URL can fetch the proxy list, so treat it as a secret.
+- **重置订阅** (or `POST /api/socks5/subscription-token`) rotates it and
+  invalidates the old URL immediately.
+- Invalid token returns `404`; while the SOCKS5 service is stopped the
+  subscription returns `503` so Clash does not import dead nodes.
+- Under the `/ops/` reverse-proxy mount no nginx change is needed: the
+  `/ops/sub/...` path is already forwarded to the Hub.
+
 MCP tools: `ops_socks_enable`, `ops_socks_disable`, `ops_socks_status`.
 
 ### Local SOCKS5 (no new port)

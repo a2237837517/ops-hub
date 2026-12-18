@@ -3,6 +3,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { z } from 'zod';
 import { requestUpgrade } from '../hub/upgrade.js';
+import { subscriptionPath } from '../hub/clash-subscription.js';
 import { JOB_STATUS } from '../protocol.js';
 import { randomToken, truncateUtf8, headTailUtf8 } from '../utils.js';
 import { saveRuntimeSettings } from '../hub/runtime-settings.js';
@@ -361,6 +362,7 @@ function createMcpServer({ config, gateway, jobs, files, store, logger }) {
         const agent = clientId ? store.findAgent(clientId) : null;
         if (clientId && !agent) throw new Error('client not found');
         if (!config.socks5.token) config.socks5.token = randomToken(32);
+        if (!config.socks5.subscriptionToken) config.socks5.subscriptionToken = randomToken(32);
         config.socks5.enabled = true;
         if (socks5.status().enabled) socks5.stop();
         socks5.start();
@@ -375,6 +377,7 @@ function createMcpServer({ config, gateway, jobs, files, store, logger }) {
           port: Number(config.socks5.port),
           username: agent ? agent.id : '从 clients 里选一个 clientId',
           password: config.socks5.token,
+          subscriptionPath: subscriptionPath(config.socks5.subscriptionToken),
           clients,
         });
       } catch (error) {
@@ -420,6 +423,7 @@ function createMcpServer({ config, gateway, jobs, files, store, logger }) {
           host: config.socks5.publicHost || config.socks5.host,
           port: Number(config.socks5.port),
           password: config.socks5.token,
+          subscriptionPath: subscriptionPath(config.socks5.subscriptionToken),
           clients,
         });
       } catch (error) {
