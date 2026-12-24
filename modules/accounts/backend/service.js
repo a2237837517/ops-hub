@@ -40,6 +40,19 @@ function normalizeEmail(value) {
   return String(value || '').trim().toLowerCase();
 }
 
+const SUBSCRIPTION_SOURCE_LABELS = {
+  order: '订单支付',
+  wechat: '微信支付',
+  redeem: '兑换码',
+  admin: '管理员开通',
+  free: '免费套餐',
+  trial: '免费试用',
+};
+
+function sourceLabel(source) {
+  return SUBSCRIPTION_SOURCE_LABELS[source] || source || '其他';
+}
+
 function validateEmail(value) {
   const email = normalizeEmail(value);
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 200) {
@@ -756,6 +769,7 @@ export class AccountsService {
     if (!Number.isFinite(addDays) || addDays <= 0) throw apiError(400, '时长必须大于 0');
     const now = nowSec();
     const current = user.subscription;
+    const beforeExpiresAt = current && Number(current.expiresAt) > now ? Number(current.expiresAt) : null;
     let base = now;
     let startsAt = now;
     if (current && Number(current.expiresAt) > now && current.planId === planId) {
@@ -771,8 +785,102 @@ export class AccountsService {
       ...(meta.orderId ? { orderId: meta.orderId } : {}),
     };
     user.updatedAt = nowIso();
+    if (!this.state.subscriptionRecords) this.state.subscriptionRecords = {};
+    const record = {
+      id: randomId('sub'),
+      userId: user.id,
+      username: user.username,
+      planId: plan.id,
+      planName: plan.name,
+      days: Math.round(addDays * 100) / 100,
+      source,
+      sourceLabel: sourceLabel(source),
+      orderId: meta.orderId || null,
+      codeId: meta.codeId || null,
+      actorId: meta.actorId || null,
+      actorType: meta.actorType || null,
+      note: String(meta.note || '').slice(0, 300),
+      beforeExpiresAt,
+      afterExpiresAt: user.subscription.expiresAt,
+      startsAt,
+      createdAt: nowIso(),
+    };
+    this.state.subscriptionRecords[record.id] = record;
     this.store.save();
     return user;
+  }
+
+  ensureSubscriptionRecords() {
+    if (this.state.meta?.subscriptionRecordsVersion >= 1) return;
+    if (!this.state.subscriptionRecords) this.state.subscriptionRecords = {};
+    const existingUsers = new Set(Object.values(this.state.subscriptionRecords).map((item) => item.userId));
+    const now = nowSec();
+    for (const user of Object.values(this.state.users)) {
+      if (!user.subscription || existingUsers.has(user.id)) continue;
+      const sub = user.subscription;
+      const plan = this.state.plans[sub.planId];
+      if (!plan) continue;
+      const start = Number(sub.startsAt) || now;
+      const days = Math.max(1, Math.round((Number(sub.expiresAt) - start) / DAY));
+      const record = {
+        id: randomId('sub'),
+        userId: user.id,
+        username: user.username,
+        planId: plan.id,
+        planName: plan.name,
+        days,
+        source: sub.source || 'admin',
+        sourceLabel: sourceLabel(sub.source || 'admin'),
+        orderId: sub.orderId || null,
+        codeId: null,
+        actorId: null,
+        actorType: null,
+        note: '历史订阅记录迁移',
+        beforeExpiresAt: null,
+        afterExpiresAt: Number(sub.expiresAt),
+        startsAt: start,
+        createdAt: sub.updatedAt || nowIso(),
+      };
+      this.state.subscriptionRecords[record.id] = record;
+    }
+    this.state.meta = { ...(this.state.meta || {}), subscriptionRecordsVersion: 1 };
+    this.store.save();
+  }
+
+  publicSubscriptionRecord(record) {
+    return {
+      id: record.id,
+      userId: record.userId,
+      username: record.username || '',
+      planId: record.planId,
+      planName: record.planName,
+      days: record.days,
+      source: record.source,
+      sourceLabel: record.sourceLabel || sourceLabel(record.source),
+      orderId: record.orderId || null,
+      codeId: record.codeId || null,
+      actorId: record.actorId || null,
+      actorType: record.actorType || null,
+      note: record.note || '',
+      beforeExpiresAt: record.beforeExpiresAt ? new Date(record.beforeExpiresAt * 1000).toISOString() : null,
+      afterExpiresAt: record.afterExpiresAt ? new Date(record.afterExpiresAt * 1000).toISOString() : null,
+      createdAt: record.createdAt,
+    };
+  }
+
+  listSubscriptionRecordsForUser(user) {
+    return Object.values(this.state.subscriptionRecords || {})
+      .filter((record) => record.userId === user.id)
+      .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)))
+      .map((record) => this.publicSubscriptionRecord(record));
+  }
+
+  listAllSubscriptionRecords({ userId = '' } = {}) {
+    return Object.values(this.state.subscriptionRecords || {})
+      .filter((record) => !userId || record.userId === userId)
+      .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)))
+      .slice(0, 500)
+      .map((record) => this.publicSubscriptionRecord(record));
   }
 
   async createOrder(user, planId, durationId, options = {}) {
@@ -857,7 +965,12 @@ export class AccountsService {
       throw apiError(400, `订单状态为 ${order.status}，无法标记已支付`);
     }
     const method = paymentMethod || order.paymentMethod || 'manual';
-    this.applyPlanGrant(order.userId, order.planId, order.days, method === 'wechat' ? 'wechat' : 'order', { orderId: order.id });
+    this.applyPlanGrant(order.userId, order.planId, order.days, method === 'wechat' ? 'wechat' : (method === 'free' ? 'free' : 'order'), {
+      orderId: order.id,
+      actorId,
+      actorType,
+      note: note || '',
+    });
     order.status = 'paid';
     order.paidAt = paidAt || nowIso();
     order.paidBy = actorId || null;
@@ -983,7 +1096,7 @@ export class AccountsService {
     if (!plan) throw apiError(400, '套餐不存在');
     const numDays = Number(days);
     if (!Number.isFinite(numDays) || numDays <= 0 || numDays > 3650) throw apiError(400, '天数必须在 1-3650 之间');
-    this.applyPlanGrant(userId, planId, numDays, 'admin');
+    this.applyPlanGrant(userId, planId, numDays, 'admin', { actorId: admin.id, actorType: 'admin', note });
     this.store.audit('admin.subscription.grant', {
       actorId: admin.id,
       userId,
@@ -1057,7 +1170,12 @@ export class AccountsService {
     if ((record.usedBy || []).includes(user.id)) throw apiError(400, '你已使用过该兑换码');
     const plan = this.state.plans[record.planId];
     if (!plan) throw apiError(400, '兑换码对应套餐不存在');
-    this.applyPlanGrant(user.id, record.planId, record.days, 'redeem', { codeId: record.id });
+    this.applyPlanGrant(user.id, record.planId, record.days, 'redeem', {
+      codeId: record.id,
+      actorId: user.id,
+      actorType: 'user',
+      note: `兑换码 ${record.codePrefix}…`,
+    });
     record.usedCount += 1;
     record.usedBy = [...(record.usedBy || []), user.id];
     this.store.save();

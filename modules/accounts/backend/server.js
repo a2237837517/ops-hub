@@ -141,6 +141,7 @@ export function createAccountsServer({ config, logger = console }) {
   const keys = loadOrCreateKeys(config.__colors.keysDir);
   const service = new AccountsService({ config, store, keys, logger });
   service.ensureBootstrapAdmin();
+  service.ensureSubscriptionRecords();
   store.cleanupSessions();
 
   const loginFailures = new Map();
@@ -427,6 +428,12 @@ export function createAccountsServer({ config, logger = console }) {
     return { success: true, record };
   });
 
+  route('GET', /^\/api\/subscription-records$/, async (req, res) => {
+    const auth = requireAuth(req, res);
+    if (!auth) return { handled: true };
+    return { success: true, records: service.listSubscriptionRecordsForUser(auth.user) };
+  });
+
   route('GET', /^\/api\/orders$/, async (req, res) => {
     const auth = requireAuth(req, res);
     if (!auth) return { handled: true };
@@ -587,6 +594,12 @@ export function createAccountsServer({ config, logger = console }) {
     });
     store.audit('admin.test_email', { actorId: auth.user.id, to });
     return { success: true, message: '测试邮件已发送' };
+  });
+
+  route('GET', /^\/api\/admin\/subscription-records$/, async (req, res, _match, url) => {
+    const auth = requireAdmin(req, res);
+    if (!auth) return { handled: true };
+    return { success: true, records: service.listAllSubscriptionRecords({ userId: url.searchParams.get('userId') || '' }) };
   });
 
   route('GET', /^\/api\/admin\/plans$/, async (req, res) => {

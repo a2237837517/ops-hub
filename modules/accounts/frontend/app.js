@@ -30,6 +30,8 @@ const state = {
   mcpGateway: { url: '', enabled: false, capabilityGranted: false },
   mcpCreated: null,
   adminSettings: null,
+  subscriptionRecords: [],
+  adminSubscriptionRecords: [],
 };
 
 let codeTimer = null;
@@ -193,6 +195,26 @@ async function refreshMe() {
 async function refreshOrders() {
   const data = await api('orders');
   state.orders = data.orders || [];
+}
+
+async function refreshSubscriptionRecords() {
+  if (!state.user) return;
+  try {
+    const data = await api('subscription-records');
+    state.subscriptionRecords = data.records || [];
+  } catch {
+    state.subscriptionRecords = [];
+  }
+}
+
+async function refreshAdminSubscriptionRecords() {
+  if (!state.user || state.user.role !== 'admin') return;
+  try {
+    const data = await api('admin/subscription-records');
+    state.adminSubscriptionRecords = data.records || [];
+  } catch {
+    state.adminSubscriptionRecords = [];
+  }
 }
 
 async function refreshAdminData(tab) {
@@ -532,6 +554,27 @@ function renderOrders() {
         </table>
       ` : '<div class="empty">还没有订单</div>'}
     </div>
+    <div class="card table-wrap">
+      <h3>订阅与开通记录</h3>
+      <p class="card-sub">订单支付、兑换码、管理员手动开通和免费试用等订阅变更都会记录在这里。</p>
+      ${state.subscriptionRecords.length ? `
+        <table>
+          <thead><tr><th>时间</th><th>套餐</th><th>时长</th><th>来源</th><th>说明</th><th>到期时间</th></tr></thead>
+          <tbody>
+            ${state.subscriptionRecords.map((record) => `
+              <tr>
+                <td>${esc(fmtDate(record.createdAt))}</td>
+                <td>${esc(record.planName || record.planId)}</td>
+                <td>${esc(record.days)} 天</td>
+                <td><span class="badge ${record.source === 'admin' ? 'purple' : record.source === 'wechat' || record.source === 'order' ? 'green' : 'blue'}">${esc(record.sourceLabel || record.source)}</span></td>
+                <td>${esc(record.note || '-')}${record.orderId ? `<div class="muted small mono">订单 ${esc(record.orderId)}</div>` : ''}</td>
+                <td>${esc(record.afterExpiresAt ? fmtDate(record.afterExpiresAt) : '-')}</td>
+              </tr>
+            `).join('')}
+          </tbody>
+        </table>
+      ` : '<div class="empty">暂无开通记录</div>'}
+    </div>
   `;
 }
 
@@ -626,6 +669,28 @@ function renderAdminOrders() {
           </tbody>
         </table>
       ` : '<div class="empty">暂无订单</div>'}
+    </div>
+    <div class="card table-wrap">
+      <h3>订阅与开通记录</h3>
+      <p class="card-sub">所有用户的订单、兑换码、管理员开通等订阅变更记录。</p>
+      ${state.adminSubscriptionRecords.length ? `
+        <table>
+          <thead><tr><th>时间</th><th>用户</th><th>套餐</th><th>时长</th><th>来源</th><th>说明</th><th>到期时间</th></tr></thead>
+          <tbody>
+            ${state.adminSubscriptionRecords.map((record) => `
+              <tr>
+                <td>${esc(fmtDate(record.createdAt))}</td>
+                <td>${esc(record.username || record.userId)}</td>
+                <td>${esc(record.planName || record.planId)}</td>
+                <td>${esc(record.days)} 天</td>
+                <td><span class="badge ${record.source === 'admin' ? 'purple' : record.source === 'wechat' || record.source === 'order' ? 'green' : 'blue'}">${esc(record.sourceLabel || record.source)}</span></td>
+                <td>${esc(record.note || '-')}${record.orderId ? `<div class="muted small mono">订单 ${esc(record.orderId)}</div>` : ''}</td>
+                <td>${esc(record.afterExpiresAt ? fmtDate(record.afterExpiresAt) : '-')}</td>
+              </tr>
+            `).join('')}
+          </tbody>
+        </table>
+      ` : '<div class="empty">暂无开通记录</div>'}
     </div>
   `;
 }
@@ -886,9 +951,14 @@ function render() {
 async function switchTab(tab) {
   state.activeTab = tab;
   if (tab === 'orders') {
-    try { await refreshOrders(); } catch (error) { toast(error.message, 'error'); }
+    try {
+      await Promise.all([refreshOrders(), refreshSubscriptionRecords()]);
+    } catch (error) { toast(error.message, 'error'); }
   } else if (tab.startsWith('admin-')) {
-    try { await refreshAdminData(tab); } catch (error) { toast(error.message, 'error'); }
+    try {
+      await refreshAdminData(tab);
+      if (tab === 'admin-orders') await refreshAdminSubscriptionRecords();
+    } catch (error) { toast(error.message, 'error'); }
   }
   render();
 }
@@ -898,9 +968,11 @@ async function reloadCurrent() {
     await refreshMe();
     await loadBase();
     await refreshMcpKeys();
-    if (state.activeTab === 'orders') await refreshOrders();
-    else if (state.activeTab.startsWith('admin-')) {
+    if (state.activeTab === 'orders') {
+      await Promise.all([refreshOrders(), refreshSubscriptionRecords()]);
+    } else if (state.activeTab.startsWith('admin-')) {
       await refreshAdminData(state.activeTab);
+      if (state.activeTab === 'admin-orders') await refreshAdminSubscriptionRecords();
       if (state.activeTab === 'admin-codes') await loadBase();
     }
   } catch (error) {
@@ -966,7 +1038,10 @@ async function syncWechatOrder(orderId, { admin = false } = {}) {
       await refreshMe();
       await loadBase();
       if (state.activeTab === 'admin-orders') await refreshAdminData('admin-orders');
-      if (state.activeTab === 'orders') await refreshOrders();
+      if (state.activeTab === 'orders') {
+        await Promise.all([refreshOrders(), refreshSubscriptionRecords()]);
+      }
+      if (state.activeTab === 'admin-orders') await refreshAdminSubscriptionRecords();
       render();
       return true;
     }
@@ -1237,6 +1312,7 @@ $('#app').addEventListener('click', async (event) => {
       const data = await api(`admin/orders/${encodeURIComponent(adminSyncBtn.dataset.adminSyncOrder)}/sync`, { method: 'POST', body: {} });
       toast(data.paid ? '订单已支付，订阅已开通' : `当前状态：${data.tradeState || '未支付'}`);
       await refreshAdminData('admin-orders');
+      await refreshAdminSubscriptionRecords();
       render();
     } catch (error) {
       toast(error.message, 'error');
@@ -1377,6 +1453,7 @@ $('#app').addEventListener('click', async (event) => {
         await api(`admin/orders/${encodeURIComponent(payBtn.dataset.payOrder)}/pay`, { method: 'POST', body: { note: values.note } });
         toast('订单已支付，订阅已开通');
         await refreshAdminData('admin-orders');
+        await refreshAdminSubscriptionRecords();
         render();
       },
     });

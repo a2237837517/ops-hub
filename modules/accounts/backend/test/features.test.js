@@ -540,3 +540,62 @@ test('MCP gateway disabled responds 503', async (t) => {
   const res2 = await call(base, '/mcp', { method: 'POST', body: '{}', headers: { Authorization: `Bearer ${keyRes.data.key}` } });
   assert.equal(res2.status, 503);
 });
+
+test('admin grant, order payment and redemption all produce visible subscription records', async (t) => {
+  const { base } = await startApp(t);
+  const adminToken = await loginAdmin(base);
+  const user = await createAndLoginUser(base, adminToken, 'recorder');
+
+  let res = await call(base, `/api/admin/users/${user.user.id}/grant`, {
+    method: 'POST',
+    token: adminToken,
+    body: { planId: 'pro', days: 5, note: '客服补开' },
+  });
+  assert.equal(res.status, 200);
+
+  res = await call(base, '/api/orders', {
+    method: 'POST',
+    token: user.token,
+    body: { planId: 'basic', durationId: '1d' },
+  });
+  assert.equal(res.status, 200);
+  const order = res.data.order;
+  res = await call(base, `/api/admin/orders/${order.id}/pay`, { method: 'POST', token: adminToken, body: { note: '线下收款' } });
+  assert.equal(res.status, 200);
+
+  res = await call(base, '/api/admin/redemption-codes', {
+    method: 'POST',
+    token: adminToken,
+    body: { planId: 'pro', durationId: '7d', maxUses: 1 },
+  });
+  assert.equal(res.status, 200);
+  const code = res.data.code;
+  res = await call(base, '/api/redeem', { method: 'POST', token: user.token, body: { code } });
+  assert.equal(res.status, 200);
+
+  const records = await call(base, '/api/subscription-records', { token: user.token });
+  assert.equal(records.status, 200);
+  const list = records.data.records;
+  assert.equal(list.length, 3);
+  const adminRecord = list.find((r) => r.source === 'admin');
+  assert.ok(adminRecord);
+  assert.equal(adminRecord.planName, '专业版');
+  assert.equal(adminRecord.days, 5);
+  assert.equal(adminRecord.note, '客服补开');
+  const adminMe = await call(base, '/api/me', { token: adminToken });
+  assert.equal(adminRecord.actorId, adminMe.data.user.id);
+  const orderRecord = list.find((r) => r.source === 'order');
+  assert.ok(orderRecord);
+  assert.equal(orderRecord.orderId, order.id);
+  assert.match(orderRecord.note, /线下收款/);
+  const redeemRecord = list.find((r) => r.source === 'redeem');
+  assert.ok(redeemRecord);
+  assert.match(redeemRecord.note, /兑换码/);
+
+  const adminRecords = await call(base, '/api/admin/subscription-records', { token: adminToken });
+  assert.equal(adminRecords.status, 200);
+  assert.ok(adminRecords.data.records.length >= 3);
+  assert.equal(adminRecords.data.records[0].username, 'recorder');
+  const forbidden = await call(base, '/api/admin/subscription-records', { token: user.token });
+  assert.equal(forbidden.status, 403);
+});
