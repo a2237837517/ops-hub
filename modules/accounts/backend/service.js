@@ -349,6 +349,30 @@ export class AccountsService {
       subscription: null,
     };
     this.state.users[user.id] = user;
+    if (role !== 'admin' && trialDays > 0) {
+      if (!this.state.subscriptionRecords) this.state.subscriptionRecords = {};
+      const trialPlan = this.state.plans[trialPlanId] || this.state.plans.basic;
+      const trialRecord = {
+        id: randomId('sub'),
+        userId: user.id,
+        username: user.username,
+        planId: trialPlan?.id || trialPlanId,
+        planName: trialPlan?.name || trialPlanId,
+        days: Math.round(trialDays * 100) / 100,
+        source: 'trial',
+        sourceLabel: sourceLabel('trial'),
+        orderId: null,
+        codeId: null,
+        actorId: admin?.id || null,
+        actorType: admin ? 'admin' : 'system',
+        note: '新用户免费试用',
+        beforeExpiresAt: null,
+        afterExpiresAt: user.trialEndsAt,
+        startsAt: user.trialStartedAt,
+        createdAt: new Date(now * 1000).toISOString(),
+      };
+      this.state.subscriptionRecords[trialRecord.id] = trialRecord;
+    }
     this.store.save();
     if (admin) this.store.audit('admin.user.create', { actorId: admin.id, userId: user.id, username, role });
     else this.store.audit('user.bootstrap', { userId: user.id, username, role });
@@ -811,39 +835,77 @@ export class AccountsService {
   }
 
   ensureSubscriptionRecords() {
-    if (this.state.meta?.subscriptionRecordsVersion >= 1) return;
+    if (this.state.meta?.subscriptionRecordsVersion >= 2) return;
     if (!this.state.subscriptionRecords) this.state.subscriptionRecords = {};
-    const existingUsers = new Set(Object.values(this.state.subscriptionRecords).map((item) => item.userId));
+    const records = () => Object.values(this.state.subscriptionRecords);
+    const hasSubscriptionRecord = (user) => records().some((item) =>
+      item.userId === user.id &&
+      item.source !== 'trial' &&
+      item.planId === user.subscription?.planId &&
+      Math.abs(Number(item.afterExpiresAt || 0) - Number(user.subscription?.expiresAt || 0)) <= 1
+    );
+    const hasTrialRecord = (user) => records().some((item) => item.userId === user.id && item.source === 'trial');
     const now = nowSec();
     for (const user of Object.values(this.state.users)) {
-      if (!user.subscription || existingUsers.has(user.id)) continue;
-      const sub = user.subscription;
-      const plan = this.state.plans[sub.planId];
-      if (!plan) continue;
-      const start = Number(sub.startsAt) || now;
-      const days = Math.max(1, Math.round((Number(sub.expiresAt) - start) / DAY));
-      const record = {
-        id: randomId('sub'),
-        userId: user.id,
-        username: user.username,
-        planId: plan.id,
-        planName: plan.name,
-        days,
-        source: sub.source || 'admin',
-        sourceLabel: sourceLabel(sub.source || 'admin'),
-        orderId: sub.orderId || null,
-        codeId: null,
-        actorId: null,
-        actorType: null,
-        note: '历史订阅记录迁移',
-        beforeExpiresAt: null,
-        afterExpiresAt: Number(sub.expiresAt),
-        startsAt: start,
-        createdAt: sub.updatedAt || nowIso(),
-      };
-      this.state.subscriptionRecords[record.id] = record;
+      if (user.subscription && !hasSubscriptionRecord(user)) {
+        const sub = user.subscription;
+        const plan = this.state.plans[sub.planId];
+        if (plan) {
+          const start = Number(sub.startsAt) || now;
+          const days = Math.max(1, Math.round((Number(sub.expiresAt) - start) / DAY));
+          const source = sub.source || 'admin';
+          const record = {
+            id: randomId('sub'),
+            userId: user.id,
+            username: user.username,
+            planId: plan.id,
+            planName: plan.name,
+            days,
+            source,
+            sourceLabel: sourceLabel(source),
+            orderId: sub.orderId || null,
+            codeId: null,
+            actorId: null,
+            actorType: null,
+            note: '历史订阅记录迁移',
+            beforeExpiresAt: null,
+            afterExpiresAt: Number(sub.expiresAt),
+            startsAt: start,
+            createdAt: sub.updatedAt || nowIso(),
+          };
+          this.state.subscriptionRecords[record.id] = record;
+        }
+      }
+      if (user.role !== 'admin' && Number(user.trialEndsAt) > Number(user.trialStartedAt || 0) && !hasTrialRecord(user)) {
+        const trialPlanId = user.trialPlanId || this.state.settings.trialPlanId || 'basic';
+        const plan = this.state.plans[trialPlanId] || this.state.plans.basic;
+        if (plan) {
+          const start = Number(user.trialStartedAt) || Number(user.trialEndsAt) - DAY;
+          const days = Math.max(1, Math.round((Number(user.trialEndsAt) - start) / DAY));
+          const record = {
+            id: randomId('sub'),
+            userId: user.id,
+            username: user.username,
+            planId: plan.id,
+            planName: plan.name,
+            days,
+            source: 'trial',
+            sourceLabel: sourceLabel('trial'),
+            orderId: null,
+            codeId: null,
+            actorId: null,
+            actorType: null,
+            note: '历史试用记录迁移',
+            beforeExpiresAt: null,
+            afterExpiresAt: Number(user.trialEndsAt),
+            startsAt: start,
+            createdAt: new Date(start * 1000).toISOString(),
+          };
+          this.state.subscriptionRecords[record.id] = record;
+        }
+      }
     }
-    this.state.meta = { ...(this.state.meta || {}), subscriptionRecordsVersion: 1 };
+    this.state.meta = { ...(this.state.meta || {}), subscriptionRecordsVersion: 2 };
     this.store.save();
   }
 

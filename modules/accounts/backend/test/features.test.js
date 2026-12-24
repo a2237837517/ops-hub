@@ -576,7 +576,11 @@ test('admin grant, order payment and redemption all produce visible subscription
   const records = await call(base, '/api/subscription-records', { token: user.token });
   assert.equal(records.status, 200);
   const list = records.data.records;
-  assert.equal(list.length, 3);
+  assert.equal(list.length, 4);
+  const trialRecord = list.find((r) => r.source === 'trial');
+  assert.ok(trialRecord);
+  assert.equal(trialRecord.planName, '基础版');
+  assert.ok(trialRecord.days >= 7);
   const adminRecord = list.find((r) => r.source === 'admin');
   assert.ok(adminRecord);
   assert.equal(adminRecord.planName, '专业版');
@@ -594,7 +598,7 @@ test('admin grant, order payment and redemption all produce visible subscription
 
   const adminRecords = await call(base, '/api/admin/subscription-records', { token: adminToken });
   assert.equal(adminRecords.status, 200);
-  assert.ok(adminRecords.data.records.length >= 3);
+  assert.ok(adminRecords.data.records.length >= 4);
   assert.equal(adminRecords.data.records[0].username, 'recorder');
   const forbidden = await call(base, '/api/admin/subscription-records', { token: user.token });
   assert.equal(forbidden.status, 403);
