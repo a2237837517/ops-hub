@@ -58,6 +58,14 @@ const DEFAULTS = {
     jobTimeoutMs: 24 * 60 * 60 * 1000,
     spoolQuotaBytes: 10 * 1024 * 1024 * 1024,
   },
+  accounts: {
+    enabled: false,
+    publicKey: '',
+    publicKeyFile: '',
+    issuer: 'ops-accounts',
+    audience: 'ops-hub',
+    clockSkewSec: 60,
+  },
   security: {
     allowedUploadRoots: ['./data/staging'],
     requireApprovalForDangerous: true,
@@ -150,6 +158,11 @@ export function loadConfig(explicitPath) {
   if (process.env.OPS_HUB_ENROLLMENT_TOKEN) config.auth.enrollmentToken = process.env.OPS_HUB_ENROLLMENT_TOKEN;
   if (process.env.OPS_HUB_MCP_TOKEN) config.auth.mcpToken = process.env.OPS_HUB_MCP_TOKEN;
   if (process.env.OPS_HUB_ADMIN_TOKEN) config.auth.adminToken = process.env.OPS_HUB_ADMIN_TOKEN;
+  if (process.env.OPS_HUB_ACCOUNTS_ENABLED !== undefined) {
+    config.accounts.enabled = !['0', 'false', 'off', ''].includes(String(process.env.OPS_HUB_ACCOUNTS_ENABLED).toLowerCase());
+  }
+  if (process.env.OPS_HUB_ACCOUNTS_PUBLIC_KEY) config.accounts.publicKey = process.env.OPS_HUB_ACCOUNTS_PUBLIC_KEY;
+  if (process.env.OPS_HUB_ACCOUNTS_PUBLIC_KEY_FILE) config.accounts.publicKeyFile = process.env.OPS_HUB_ACCOUNTS_PUBLIC_KEY_FILE;
 
   config.hub.port = Number(config.hub.port);
   config.hub.heartbeatIntervalSec = Number(config.hub.heartbeatIntervalSec);
@@ -158,6 +171,9 @@ export function loadConfig(explicitPath) {
   config.hub.dataDir = resolveFrom(PROJECT_ROOT, config.hub.dataDir);
   config.security.allowedUploadRoots = (config.security.allowedUploadRoots || [])
     .map((item) => resolveFrom(PROJECT_ROOT, item));
+  if (config.accounts?.publicKeyFile) {
+    config.accounts.publicKeyFile = resolveFrom(PROJECT_ROOT, config.accounts.publicKeyFile);
+  }
 
   validateConfig(config);
   ensureDirs(config);
@@ -204,6 +220,11 @@ export function publicConfig(config) {
     file: config.__file,
     hub: config.hub,
     limits: config.limits,
+    accounts: {
+      enabled: Boolean(config.accounts?.enabled),
+      issuer: config.accounts?.issuer || 'ops-accounts',
+      audience: config.accounts?.audience || 'ops-hub',
+    },
     security: {
       allowedUploadRoots: config.security.allowedUploadRoots,
       requireApprovalForDangerous: config.security.requireApprovalForDangerous,

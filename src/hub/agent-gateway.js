@@ -7,11 +7,12 @@ import { nowIso, randomId, randomToken } from '../utils.js';
 const CLIENT_ID_RE = /^[A-Za-z0-9_.:-]{1,120}$/;
 
 export class AgentGateway extends EventEmitter {
-  constructor({ httpServer, config, store, logger }) {
+  constructor({ httpServer, config, store, logger, capabilityAuth = null }) {
     super();
     this.config = config;
     this.store = store;
     this.logger = logger;
+    this.capabilityAuth = capabilityAuth;
     this.connections = new Map(); // clientId -> connection
     this.pendingRpc = new Map(); // requestId -> { resolve, reject, timer, clientId }
     this.helloTimers = new Map(); // ws -> timer
@@ -212,16 +213,54 @@ export class AgentGateway extends EventEmitter {
       return;
     }
 
+    const enrollmentToken = String(msg.enrollmentToken || '');
+    const legacyEnrollmentOk = Boolean(
+      this.config.auth.enrollmentToken && enrollmentToken === this.config.auth.enrollmentToken,
+    );
+    const fingerprintOk = Boolean(
+      agent &&
+      agent.machineFingerprint &&
+      machineFingerprint &&
+      agent.machineFingerprint === machineFingerprint,
+    );
+    let ownerId = agent?.ownerId ?? null;
+    let enrollmentClaims = null;
+    const checkSignedEnrollment = (forRecovery, existingAgent) => {
+      if (!this.capabilityAuth?.enabled) return { error: 'invalid enrollment token' };
+      const claims = this.capabilityAuth.verifyEnrollmentToken(enrollmentToken);
+      if (!claims) return { error: 'invalid enrollment token' };
+      if (!claims.jti) return { error: 'invalid enrollment token' };
+      if (this.store.isEnrollmentJtiUsed(claims.jti)) return { error: 'invalid enrollment token' };
+      if (existingAgent) {
+        if (existingAgent.ownerId !== claims.ownerId) return { error: 'invalid enrollment token' };
+      }
+      if (claims.maxClients !== null) {
+        const owned = this.store
+          .listAgents()
+          .filter((item) => item.ownerId === claims.ownerId && (!existingAgent || item.id !== existingAgent.id)).length;
+        if (owned >= Math.max(0, claims.maxClients)) return { error: 'client limit reached' };
+      }
+      return { claims };
+    };
+
     if (agent && agent.tokenHash) {
       const tokenOk = Boolean(msg.agentToken) && hashToken(msg.agentToken) === agent.tokenHash;
       // 同一台机器丢了 agent-state.json（重装、还原、reset-id）时，允许用 enrollmentToken 换发新 token。
-      const canRecover =
-        !tokenOk &&
-        this.config.auth.enrollmentToken &&
-        msg.enrollmentToken === this.config.auth.enrollmentToken &&
-        agent.machineFingerprint &&
-        machineFingerprint &&
-        agent.machineFingerprint === machineFingerprint;
+      let canRecover = false;
+      if (!tokenOk && fingerprintOk) {
+        if (legacyEnrollmentOk && agent.ownerId == null) {
+          canRecover = true;
+        } else if (!legacyEnrollmentOk) {
+          const result = checkSignedEnrollment(true, agent);
+          if (result.claims) {
+            enrollmentClaims = result.claims;
+            canRecover = true;
+          } else if (result.error === 'client limit reached') {
+            fail(result.error);
+            return;
+          }
+        }
+      }
       if (!tokenOk && !canRecover) {
         this.store.audit('agent.auth.failed', {
           clientId,
@@ -232,20 +271,35 @@ export class AgentGateway extends EventEmitter {
         return;
       }
       if (canRecover) {
+        if (enrollmentClaims) {
+          if (!this.store.useEnrollmentJti(enrollmentClaims.jti, enrollmentClaims.exp)) {
+            fail('invalid enrollment token');
+            return;
+          }
+          ownerId = enrollmentClaims.ownerId;
+          agent.ownerId = ownerId;
+        }
         issuedToken = randomToken(32);
         agent.tokenHash = hashToken(issuedToken);
         this.store.upsertAgent(agent);
-        this.store.audit('agent.token.reissued', { clientId, remoteAddress: ws.remoteAddress });
+        this.store.audit('agent.token.reissued', { clientId, remoteAddress: ws.remoteAddress, ownerId });
       }
     } else {
-      if (!this.config.auth.enrollmentToken || msg.enrollmentToken !== this.config.auth.enrollmentToken) {
-        this.store.audit('agent.auth.failed', {
-          clientId,
-          remoteAddress: ws.remoteAddress,
-          reason: 'bad enrollment token',
-        });
-        fail('invalid enrollment token');
-        return;
+      if (legacyEnrollmentOk) {
+        ownerId = null;
+      } else {
+        const result = checkSignedEnrollment(false, agent);
+        if (!result.claims) {
+          this.store.audit('agent.auth.failed', {
+            clientId,
+            remoteAddress: ws.remoteAddress,
+            reason: 'bad enrollment token',
+          });
+          fail(result.error || 'invalid enrollment token');
+          return;
+        }
+        enrollmentClaims = result.claims;
+        ownerId = result.claims.ownerId;
       }
       if (!agent) {
         if (this.store.listAgents().length >= this.config.hub.maxClients) {
@@ -266,13 +320,21 @@ export class AgentGateway extends EventEmitter {
           machineFingerprint,
           features: Array.isArray(msg.features) ? msg.features.map(String).slice(0, 64) : [],
           caps: msg.caps && typeof msg.caps === 'object' ? msg.caps : null,
+          ownerId,
           createdAt: nowIso(),
         };
       }
       issuedToken = randomToken(32);
       agent.tokenHash = hashToken(issuedToken);
+      agent.ownerId = ownerId;
+      if (enrollmentClaims) {
+        if (!this.store.useEnrollmentJti(enrollmentClaims.jti, enrollmentClaims.exp)) {
+          fail('invalid enrollment token');
+          return;
+        }
+      }
       this.store.upsertAgent(agent);
-      this.store.audit('agent.enrolled', { clientId, remoteAddress: ws.remoteAddress });
+      this.store.audit('agent.enrolled', { clientId, remoteAddress: ws.remoteAddress, ownerId });
     }
 
     // 同一个 clientId 只保留最新连接
@@ -316,6 +378,7 @@ export class AgentGateway extends EventEmitter {
       machineId: machineId || agent.machineId || '',
       machineFingerprint: machineFingerprint || agent.machineFingerprint || '',
       tags: Array.isArray(msg.tags) ? msg.tags.map(String).slice(0, 30) : agent.tags || [],
+      ownerId: agent.ownerId ?? null,
       features: Array.isArray(msg.features) ? msg.features.map(String).slice(0, 64) : agent.features || [],
       caps: msg.caps && typeof msg.caps === 'object' ? msg.caps : agent.caps || null,
     });

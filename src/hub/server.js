@@ -5,6 +5,7 @@ import crypto from 'node:crypto';
 import { pipeline } from 'node:stream/promises';
 import express from 'express';
 import { AgentGateway } from './agent-gateway.js';
+import { createCapabilityAuth } from './capability-auth.js';
 import { JobManager } from './job-manager.js';
 import { FileManager } from './file-manager.js';
 import { TunnelGateway } from './tunnel-gateway.js';
@@ -33,6 +34,7 @@ export async function startHub(config) {
     file: path.join(config.hub.dataDir, 'logs', 'hub.log'),
   });
   const store = new Store(config.hub.dataDir, logger);
+  const capabilityAuth = createCapabilityAuth(config, logger);
   const app = express();
   app.disable('x-powered-by');
   app.use((req, res, next) => {
@@ -53,7 +55,7 @@ export async function startHub(config) {
     sockets.add(socket);
     socket.on('close', () => sockets.delete(socket));
   });
-  const gateway = new AgentGateway({ httpServer: server, config, store, logger });
+  const gateway = new AgentGateway({ httpServer: server, config, store, logger, capabilityAuth });
   const jobs = new JobManager({ gateway, store, config, logger });
   const files = new FileManager({ gateway, store, config, logger });
   const tunnels = new TunnelGateway({ httpServer: server, config, store, logger, agentGateway: gateway });
@@ -66,14 +68,143 @@ export async function startHub(config) {
     }
   }
 
-  const adminAuth = (req, res, next) => {
+  const requestToken = (req) => {
     const header = String(req.get('authorization') || '');
     const bearer = header.toLowerCase().startsWith('bearer ') ? header.slice(7).trim() : '';
-    const token = bearer || String(req.query.token || '');
-    if (!token || token !== config.auth.adminToken) {
-      res.status(401).json({ success: false, message: 'invalid admin token' });
+    return bearer || String(req.query.token || '').trim();
+  };
+
+  const resolvePrincipal = (req) => {
+    const token = requestToken(req);
+    if (!token) return null;
+    if (token === config.auth.adminToken) {
+      return { type: 'admin', isAdmin: true, ownerId: null, capabilities: '*', limits: {}, exp: null };
+    }
+    if (capabilityAuth.enabled) {
+      const claims = capabilityAuth.verifyCapabilityToken(token);
+      if (claims) return capabilityAuth.principalFromClaims(claims);
+    }
+    return null;
+  };
+
+  const adminAuth = (req, res, next) => {
+    const principal = resolvePrincipal(req);
+    if (!principal) {
+      res.status(401).json({ success: false, message: 'invalid token' });
       return;
     }
+    req.principal = principal;
+    next();
+  };
+
+  const requireAdmin = (req, res, next) => {
+    if (req.principal?.isAdmin) return next();
+    return res.status(403).json({ success: false, message: '需要平台管理员权限', code: 'ADMIN_REQUIRED' });
+  };
+
+  const requireCapability = (capability) => (req, res, next) => {
+    if (capabilityAuth.hasCapability(req.principal, capability)) return next();
+    return res.status(403).json({
+      success: false,
+      message: `当前账号未开通能力: ${capability}`,
+      code: 'CAPABILITY_REQUIRED',
+      capability,
+    });
+  };
+
+  const canSeeAgent = (principal, agent) => {
+    if (!principal || !agent) return false;
+    if (principal.isAdmin) return true;
+    const owner = agent.ownerId ?? null;
+    return Boolean(owner) && owner === principal.ownerId;
+  };
+
+  const jobOwnerId = (job) => job?.ownerId ?? store.getAgent(job?.clientId)?.ownerId ?? null;
+  const canSeeJob = (principal, job) => {
+    if (!principal || !job) return false;
+    if (principal.isAdmin) return true;
+    const owner = jobOwnerId(job);
+    return Boolean(owner) && owner === principal.ownerId;
+  };
+  const visibleAgentIds = (principal) =>
+    new Set(store.listAgents().filter((agent) => canSeeAgent(principal, agent)).map((agent) => agent.id));
+
+  const apiPathOf = (req) => {
+    try {
+      return new URL(req.originalUrl, 'http://localhost').pathname;
+    } catch {
+      return req.path;
+    }
+  };
+
+  const ADMIN_ONLY_PREFIXES = [
+    '/api/config',
+    '/api/settings',
+    '/api/agent-config',
+    '/api/agent-package',
+    '/api/revoked',
+    '/api/socks5',
+    '/api/tunnels',
+    '/api/forwards',
+  ];
+
+  const capabilityFor = (method, path) => {
+    if (path === '/api/clients' && method === 'GET') return 'client.list';
+    if (/^\/api\/clients\/[^/]+$/.test(path)) {
+      if (method === 'GET') return 'client.info';
+      if (method === 'PATCH' || method === 'DELETE') return 'client.manage';
+    }
+    if (/^\/api\/clients\/[^/]+\/latency$/.test(path) && method === 'GET') return 'client.info';
+    if (/^\/api\/clients\/[^/]+\/jobs$/.test(path) && method === 'GET') return 'job.manage';
+    if (/^\/api\/clients\/[^/]+\/exec$/.test(path) && method === 'POST') return 'terminal.exec';
+    if (/^\/api\/clients\/[^/]+\/shell-session$/.test(path) && method === 'POST') return 'terminal.session';
+    if (/^\/api\/clients\/[^/]+\/upgrade$/.test(path) && method === 'POST') return 'client.manage';
+    if (/^\/api\/clients\/[^/]+\/files$/.test(path)) return method === 'DELETE' ? 'file.write' : 'file.read';
+    if (/^\/api\/clients\/[^/]+\/files\/(read|tail)$/.test(path) && method === 'GET') return 'file.read';
+    if (/^\/api\/clients\/[^/]+\/files\/write$/.test(path) && method === 'POST') return 'file.write';
+    if (/^\/api\/clients\/[^/]+\/files\/upload(\/.*)?$/.test(path) && method === 'POST') return 'file.transfer';
+    if (/^\/api\/clients\/[^/]+\/files\/download$/.test(path) && method === 'GET') return 'file.transfer';
+    if (/^\/api\/jobs(\/|$)/.test(path)) return 'job.manage';
+    if (path === '/api/transfers' && method === 'GET') return 'job.manage';
+    if (path === '/api/audit' && method === 'GET') return 'client.info';
+    return null;
+  };
+
+  const capabilityGate = (req, res, next) => {
+    if (!req.principal) return res.status(401).json({ success: false, message: 'invalid token' });
+    if (req.principal.isAdmin) return next();
+    const path = apiPathOf(req);
+    if (path === '/api/downloads' || path === '/api/agent-versions' || path === '/api/capabilities') return next();
+    if (
+      ADMIN_ONLY_PREFIXES.some((prefix) => path === prefix || path.startsWith(`${prefix}/`)) ||
+      /^\/api\/clients\/[^/]+\/(unrevoke|tunnel-command)$/.test(path)
+    ) {
+      return requireAdmin(req, res, next);
+    }
+    const capability = capabilityFor(req.method.toUpperCase(), path);
+    if (!capability) {
+      return res.status(403).json({ success: false, message: '当前账号无权访问该接口', code: 'FORBIDDEN' });
+    }
+    return requireCapability(capability)(req, res, next);
+  };
+
+  const clientScope = (req, res, next) => {
+    const path = apiPathOf(req);
+    if (/^\/api\/clients\/[^/]+\/unrevoke$/.test(path)) return next();
+    const agent = store.findAgent(req.params.id);
+    if (!agent || !canSeeAgent(req.principal, agent)) {
+      return res.status(404).json({ success: false, message: 'client not found' });
+    }
+    req.agent = agent;
+    next();
+  };
+
+  const jobScope = (req, res, next) => {
+    const job = store.getJob(req.params.id);
+    if (!job || !canSeeJob(req.principal, job)) {
+      return res.status(404).json({ success: false, message: 'job not found' });
+    }
+    req.job = job;
     next();
   };
 
@@ -183,9 +314,35 @@ export async function startHub(config) {
 
   app.use('/api', adminAuth);
 
-  app.get('/api/auth/check', (_req, res) => {
-    res.json({ ok: true });
+  app.get('/api/auth/check', (req, res) => {
+    res.json({ ok: true, principal: capabilityAuth.publicPrincipal(req.principal) });
   });
+
+  app.get('/api/me', (req, res) => {
+    const principal = req.principal;
+    let modules = ['clients', 'tasks', 'downloads', 'proxy', 'revoked', 'settings'];
+    if (!principal.isAdmin) {
+      const visible = ['downloads'];
+      if (capabilityAuth.hasCapability(principal, 'client.list')) visible.unshift('clients');
+      if (capabilityAuth.hasCapability(principal, 'job.manage')) visible.push('tasks');
+      modules = [...new Set(visible)];
+    }
+    res.json({
+      success: true,
+      principal: capabilityAuth.publicPrincipal(principal),
+      catalog: capabilityAuth.capabilities,
+      accountsEnabled: capabilityAuth.enabled,
+      modules,
+    });
+  });
+
+  app.get('/api/capabilities', (_req, res) => {
+    res.json({ success: true, capabilities: capabilityAuth.capabilities });
+  });
+
+  app.use('/api', capabilityGate);
+  app.use('/api/clients/:id', clientScope);
+  app.use('/api/jobs/:id', jobScope);
 
   app.get('/api/config', (_req, res) => {
     res.json({
@@ -681,6 +838,7 @@ export async function startHub(config) {
   app.get('/api/clients', (req, res) => {
     const clients = store
       .listAgents({ tag: req.query.tag, status: req.query.status, query: req.query.query })
+      .filter((agent) => canSeeAgent(req.principal, agent))
       .map((agent) => withDisplay(agent, false));
     res.json({ success: true, count: clients.length, clients });
   });
@@ -781,12 +939,22 @@ export async function startHub(config) {
   }));
 
   app.get('/api/jobs', (req, res) => {
+    const principal = req.principal;
+    const requestedClient = req.query.clientId ? store.findAgent(req.query.clientId) : null;
+    const clientId = requestedClient ? requestedClient.id : req.query.clientId;
+    if (clientId && !principal.isAdmin) {
+      const agent = store.getAgent(clientId) || store.findAgent(clientId);
+      if (!agent || !canSeeAgent(principal, agent)) {
+        return res.json({ success: true, jobs: [] });
+      }
+    }
     res.json({
       success: true,
       jobs: jobs.listJobs({
-        clientId: req.query.clientId,
+        clientId,
         status: req.query.status,
         limit: clamp(req.query.limit || 100, 1, 500),
+        filterFn: principal.isAdmin ? null : (job) => canSeeJob(principal, job),
       }),
     });
   });
@@ -903,14 +1071,29 @@ export async function startHub(config) {
   });
 
   app.get('/api/transfers', (req, res) => {
+    const principal = req.principal;
     const list = Object.values(store.state.transfers)
+      .filter((transfer) => {
+        if (principal.isAdmin) return true;
+        const owner = transfer.ownerId ?? store.getAgent(transfer.clientId)?.ownerId ?? null;
+        return Boolean(owner) && owner === principal.ownerId;
+      })
       .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)))
       .slice(0, clamp(req.query.limit || 100, 1, 500));
     res.json({ success: true, transfers: list });
   });
 
   app.get('/api/audit', (req, res) => {
-    res.json({ success: true, audit: store.listAudit(clamp(req.query.limit || 100, 1, 1000)) });
+    const limit = clamp(req.query.limit || 100, 1, 1000);
+    const principal = req.principal;
+    if (principal.isAdmin) {
+      return res.json({ success: true, audit: store.listAudit(limit) });
+    }
+    const visible = visibleAgentIds(principal);
+    const rows = store
+      .listAudit(Math.max(limit * 5, 1000))
+      .filter((row) => (row.clientId && visible.has(row.clientId)) || row.ownerId === principal.ownerId);
+    return res.json({ success: true, audit: rows.slice(0, limit) });
   });
 
   // 文件浏览

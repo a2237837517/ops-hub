@@ -1,0 +1,1008 @@
+const API_BASE = new URL('api/', document.baseURI).toString();
+
+const state = {
+  loading: true,
+  user: null,
+  entitlement: null,
+  settings: null,
+  core: null,
+  plans: [],
+  catalog: [],
+  durations: [],
+  orders: [],
+  adminUsers: [],
+  adminOrders: [],
+  adminPlans: [],
+  adminCatalog: [],
+  codes: [],
+  adminSettings: null,
+  audit: [],
+  activeTab: 'overview',
+  tokenData: null,
+  enrollData: null,
+  createdUser: null,
+  generatedCode: null,
+  authError: '',
+};
+
+const $ = (sel, root = document) => root.querySelector(sel);
+const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
+
+function esc(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function toast(text, kind = 'ok') {
+  let box = $('#toast-box');
+  if (!box) {
+    box = document.createElement('div');
+    box.id = 'toast-box';
+    box.style.cssText = 'position:fixed;right:18px;bottom:18px;z-index:100;display:flex;flex-direction:column;gap:8px;max-width:min(420px,90vw);';
+    document.body.appendChild(box);
+  }
+  const item = document.createElement('div');
+  item.textContent = text;
+  const color = kind === 'error' ? '#ff6b6b' : kind === 'warn' ? '#ffd166' : '#3ddc97';
+  item.style.cssText = `background:#131b24;border:1px solid ${color};color:${color};padding:10px 13px;border-radius:9px;font-size:13px;box-shadow:0 10px 30px rgba(0,0,0,.35);word-break:break-word;`;
+  box.appendChild(item);
+  setTimeout(() => item.remove(), 4200);
+}
+
+async function api(path, options = {}) {
+  const { method = 'GET', body } = options;
+  const headers = {};
+  if (body !== undefined) headers['Content-Type'] = 'application/json';
+  const res = await fetch(API_BASE + String(path).replace(/^\/+/, ''), {
+    method,
+    headers,
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+    credentials: 'same-origin',
+  });
+  let data = null;
+  try {
+    data = await res.json();
+  } catch {
+    // ignore
+  }
+  if (!res.ok || data?.success === false) {
+    const err = new Error(data?.message || `HTTP ${res.status}`);
+    err.status = res.status;
+    err.code = data?.code || '';
+    if (res.status === 401 && path !== 'auth/login') {
+      state.user = null;
+      state.entitlement = null;
+    }
+    throw err;
+  }
+  return data || {};
+}
+
+function fmtDate(value) {
+  if (!value) return '-';
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return String(value);
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+}
+
+function fmtMoney(cents) {
+  const n = Number(cents) || 0;
+  return `¥${(n / 100).toFixed(n % 100 === 0 ? 0 : 2)}`;
+}
+
+function durationLabel(seconds) {
+  const s = Number(seconds) || 0;
+  if (s <= 0) return '-';
+  if (s < 3600) return `${Math.ceil(s / 60)} 分钟`;
+  if (s < 86400) return `${Math.round(s / 3600)} 小时`;
+  return `${Math.round(s / 86400)} 天`;
+}
+
+function statusBadge(entitlement) {
+  if (!entitlement) return '';
+  if (entitlement.kind === 'admin') return '<span class="badge purple">管理员</span>';
+  if (entitlement.kind === 'paid') return '<span class="badge green">已订阅</span>';
+  if (entitlement.kind === 'trial') return '<span class="badge yellow">试用中</span>';
+  return '<span class="badge red">已过期</span>';
+}
+
+function orderStatusBadge(status) {
+  const map = {
+    pending: ['yellow', '待支付'],
+    paid: ['green', '已支付'],
+    cancelled: ['red', '已取消'],
+    refunded: ['purple', '已退款'],
+  };
+  const [cls, label] = map[status] || ['', status];
+  return `<span class="badge ${cls}">${esc(label)}</span>`;
+}
+
+function catalogName(id) {
+  const all = [...state.catalog, ...state.adminCatalog];
+  return all.find((item) => item.id === id)?.name || id;
+}
+
+function roleLabel(role) {
+  return role === 'admin' ? '管理员' : '普通用户';
+}
+
+async function loadBase() {
+  const [catalog, plans] = await Promise.all([api('catalog'), api('plans')]);
+  state.catalog = catalog.capabilities || [];
+  state.durations = catalog.durations || [];
+  state.plans = plans.plans || [];
+  state.settings = plans.settings || null;
+  state.core = plans.core || catalog.core || null;
+}
+
+async function refreshMe() {
+  const me = await api('me');
+  state.user = me.user;
+  state.entitlement = me.entitlement;
+  state.settings = me.settings || state.settings;
+  state.core = me.core || state.core;
+}
+
+async function refreshOrders() {
+  const data = await api('orders');
+  state.orders = data.orders || [];
+}
+
+async function refreshAdminData(tab) {
+  if (!state.user || state.user.role !== 'admin') return;
+  if (tab === 'admin-users') state.adminUsers = (await api('admin/users')).users || [];
+  if (tab === 'admin-orders') state.adminOrders = (await api('admin/orders')).orders || [];
+  if (tab === 'admin-plans') {
+    const data = await api('admin/plans');
+    state.adminPlans = data.plans || [];
+    state.adminCatalog = data.capabilities || [];
+    state.durations = data.durations || state.durations;
+  }
+  if (tab === 'admin-codes') state.codes = (await api('admin/redemption-codes')).codes || [];
+  if (tab === 'admin-settings') state.adminSettings = (await api('admin/settings')).settings || {};
+  if (tab === 'admin-audit') state.audit = (await api('admin/audit?limit=200')).audit || [];
+}
+
+async function boot() {
+  try {
+    await refreshMe();
+    await loadBase();
+  } catch {
+    state.user = null;
+  } finally {
+    state.loading = false;
+    render();
+  }
+}
+
+function renderLogin() {
+  return `
+    <div class="login-wrap">
+      <div class="login-card">
+        <div class="brand">
+          <div class="brand-logo">O</div>
+          <div>
+            <h1>Ops Hub 账号中心</h1>
+            <p>用户管理、订阅与能力授权</p>
+          </div>
+        </div>
+        <form id="login-form">
+          <div class="field">
+            <label>用户名</label>
+            <input type="text" name="username" autocomplete="username" required autofocus />
+          </div>
+          <div class="field">
+            <label>密码</label>
+            <input type="password" name="password" autocomplete="current-password" required />
+          </div>
+          ${state.authError ? `<div class="msg error" style="margin-bottom:12px">${esc(state.authError)}</div>` : ''}
+          <button class="btn primary" type="submit" style="width:100%;justify-content:center">登录</button>
+        </form>
+        <p class="muted small" style="margin:14px 0 0;line-height:1.6">
+          账号由管理员创建。平台管理员也可以使用 Ops Hub 原管理 Token 直接访问运维面板。
+        </p>
+      </div>
+    </div>
+  `;
+}
+
+function navButton(id, label) {
+  return `<button type="button" data-tab="${id}" class="${state.activeTab === id ? 'active' : ''}">${esc(label)}</button>`;
+}
+
+function renderNav() {
+  const admin = state.user?.role === 'admin';
+  return `
+    <nav class="nav">
+      ${navButton('overview', '概览与订阅')}
+      ${navButton('orders', '我的订单')}
+      ${admin ? '<div class="nav-sep"></div>' : ''}
+      ${admin ? navButton('admin-users', '用户管理') : ''}
+      ${admin ? navButton('admin-orders', '订单管理') : ''}
+      ${admin ? navButton('admin-plans', '套餐管理') : ''}
+      ${admin ? navButton('admin-codes', '兑换码') : ''}
+      ${admin ? navButton('admin-settings', '系统设置') : ''}
+      ${admin ? navButton('admin-audit', '审计日志') : ''}
+    </nav>
+  `;
+}
+
+function renderOverview() {
+  const ent = state.entitlement || {};
+  const core = state.core || {};
+  const caps = ent.capabilityDetails || [];
+  const enabledCaps = caps.filter((c) => c.enabled);
+  const expiryLine = ent.kind === 'admin'
+    ? '管理员拥有全部能力'
+    : ent.active
+      ? `到期时间：${fmtDate(ent.expiresAt)}（剩余 ${ent.daysLeft ?? '-'} 天）`
+      : '免费试用/订阅已过期，请购买订阅或使用兑换码开通。';
+  return `
+    <div class="page-head">
+      <div>
+        <h2>欢迎，${esc(state.user.displayName || state.user.username)}</h2>
+        <p>${esc(state.user.username)} · ${esc(roleLabel(state.user.role))} · 管理你的订阅、能力与客户端</p>
+      </div>
+      <button class="btn" data-action="reload">刷新</button>
+    </div>
+
+    <div class="grid-2">
+      <div class="card">
+        <h3>当前订阅 ${statusBadge(ent)}</h3>
+        <div class="stat-line"><span class="k">套餐</span><b>${esc(ent.planName || '-')}</b></div>
+        <div class="stat-line"><span class="k">状态</span><span>${esc(ent.kind === 'admin' ? '平台管理员' : ent.kind === 'trial' ? '免费试用' : ent.kind === 'paid' ? '付费订阅' : '已过期')}</span></div>
+        <div class="stat-line"><span class="k">有效期</span><span>${esc(expiryLine)}</span></div>
+        <div class="stat-line"><span class="k">客户端额度</span><span>${ent.limits?.maxClients ?? '-'}</span></div>
+        <div class="stat-line"><span class="k">并发任务</span><span>${ent.limits?.maxConcurrentJobs ?? '-'}</span></div>
+        <div class="stat-line"><span class="k">已开通能力</span><span>${enabledCaps.length} / ${caps.length}</span></div>
+      </div>
+
+      <div class="card">
+        <h3>运维访问与客户端安装</h3>
+        <p class="card-sub">使用短期访问凭证进入 Ops Hub；客户端通过一次性注册凭证绑定到当前账号，别人看不到你的客户端。</p>
+        <div class="actions-row">
+          <button class="btn primary" data-action="get-token">获取运维访问凭证</button>
+          <button class="btn" data-action="get-enroll">生成客户端注册配置</button>
+        </div>
+        ${state.tokenData ? `
+          <div class="copy-box">
+            <div class="row">
+              <b>访问凭证</b>
+              <div class="actions-row">
+                <button class="btn small" data-copy="#token-text">复制 Token</button>
+                <a class="btn small primary" href="${esc(state.tokenData.launchUrl)}" target="_blank" rel="noopener">打开运维面板</a>
+              </div>
+            </div>
+            <div id="token-text" class="token-box mono">${esc(state.tokenData.token)}</div>
+            <div class="muted small" style="margin-top:6px">有效期至 ${esc(fmtDate(state.tokenData.expiresAt))}；到期后回到这里重新获取。</div>
+          </div>
+        ` : ''}
+        ${state.enrollData ? `
+          <div class="copy-box">
+            <div class="row">
+              <b>客户端配置（一次性）</b>
+              <div class="actions-row">
+                <button class="btn small" data-copy="#enroll-config">复制 config.json</button>
+                <a class="btn small" href="${esc((core.downloadsUrl || '') + 'ops-agent-windows-amd64.zip')}" target="_blank" rel="noopener">Windows 安装包</a>
+                <a class="btn small" href="${esc((core.downloadsUrl || '') + 'ops-agent-linux-amd64.tar.gz')}" target="_blank" rel="noopener">Linux 安装包</a>
+              </div>
+            </div>
+            <pre id="enroll-config" class="token-box mono" style="margin:0">${esc(JSON.stringify(state.enrollData.agentConfig, null, 2))}</pre>
+            <div class="muted small" style="margin-top:6px">
+              凭证有效期至 ${esc(fmtDate(state.enrollData.expiresAt))}；最多绑定 ${state.enrollData.maxClients ?? '不限'} 个客户端；安装后只有当前账号和平台管理员能看到。
+            </div>
+          </div>
+        ` : ''}
+      </div>
+    </div>
+
+    <div class="card">
+      <h3>我的能力</h3>
+      <p class="card-sub">订阅生效期间可用；未付费或已过期的能力会在服务端被拒绝。</p>
+      <div class="caps-list">
+        ${caps.map((cap) => `
+          <div class="cap-item ${cap.enabled ? '' : 'disabled'}">
+            <div>
+              <div class="name">${esc(cap.name)} <span class="pill">${esc(cap.id)}</span></div>
+              <div class="desc">${esc(cap.description || '')}</div>
+            </div>
+            <span class="badge ${cap.enabled ? 'green' : ''}">${cap.enabled ? '已开通' : '未开通'}</span>
+          </div>
+        `).join('')}
+      </div>
+    </div>
+
+    <div class="card">
+      <h3>套餐与订阅</h3>
+      <p class="card-sub">需要付费时先创建订单，管理员确认收款后开通；也可以使用管理员发放的兑换码立即开通。</p>
+      <div class="form-row" style="margin-bottom:12px">
+        <div class="field" style="flex:1;min-width:240px">
+          <label>兑换码</label>
+          <input type="text" id="redeem-code" placeholder="OPS-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX" />
+        </div>
+        <button class="btn primary" data-action="redeem">兑换</button>
+      </div>
+      <div class="grid-3">
+        ${state.plans.map((plan) => `
+          <div class="plan-card">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+              <h4>${esc(plan.name)}</h4>
+              <span class="badge blue">${plan.capabilities.length} 项能力</span>
+            </div>
+            <div class="desc">${esc(plan.description || '')}</div>
+            <div class="muted small">客户端 ${plan.limits?.maxClients ?? '-'} 个 · 并发任务 ${plan.limits?.maxConcurrentJobs ?? '-'}</div>
+            <div>
+              ${(plan.durations || []).map((dur) => `
+                <div class="duration-row">
+                  <span>${esc(dur.label)}</span>
+                  <span style="display:flex;align-items:center;gap:8px">
+                    <span class="price">${esc(fmtMoney(dur.priceCents))}</span>
+                    <button class="btn small primary" data-buy-plan="${esc(plan.id)}" data-buy-duration="${esc(dur.id)}">订阅</button>
+                  </span>
+                </div>
+              `).join('')}
+            </div>
+          </div>
+        `).join('')}
+      </div>
+    </div>
+  `;
+}
+
+function renderOrders() {
+  return `
+    <div class="page-head">
+      <div><h2>我的订单</h2><p>待支付订单请联系平台管理员确认收款；确认后订阅自动生效。</p></div>
+      <button class="btn" data-action="reload">刷新</button>
+    </div>
+    <div class="card table-wrap">
+      ${state.orders.length ? `
+        <table>
+          <thead><tr><th>订单号</th><th>套餐</th><th>时长</th><th>金额</th><th>状态</th><th>创建时间</th><th>支付时间</th></tr></thead>
+          <tbody>
+            ${state.orders.map((order) => `
+              <tr>
+                <td class="mono">${esc(order.id)}</td>
+                <td>${esc(order.planName || order.planId)}</td>
+                <td>${esc(order.durationLabel)}（${order.days} 天）</td>
+                <td>${esc(fmtMoney(order.amountCents))}</td>
+                <td>${orderStatusBadge(order.status)}</td>
+                <td>${esc(fmtDate(order.createdAt))}</td>
+                <td>${esc(fmtDate(order.paidAt))}</td>
+              </tr>
+            `).join('')}
+          </tbody>
+        </table>
+      ` : '<div class="empty">还没有订单</div>'}
+    </div>
+  `;
+}
+
+function renderAdminUsers() {
+  return `
+    <div class="page-head">
+      <div><h2>用户管理</h2><p>创建账号、分配角色、开通/延期订阅、重置密码。新用户默认有试用期。</p></div>
+      <button class="btn" data-action="reload">刷新</button>
+    </div>
+    <div class="card">
+      <h3>创建用户</h3>
+      <form id="create-user-form" class="form-row">
+        <div class="field"><label>用户名</label><input type="text" name="username" placeholder="3-32 位字母数字._-" required /></div>
+        <div class="field"><label>显示名</label><input type="text" name="displayName" placeholder="可选" /></div>
+        <div class="field"><label>角色</label><select name="role"><option value="user">普通用户</option><option value="admin">管理员</option></select></div>
+        <div class="field"><label>初始密码（留空自动生成）</label><input type="text" name="password" placeholder="留空自动生成" /></div>
+        <div class="field"><label>试用天数（留空按系统设置）</label><input type="number" name="trialDays" min="0" max="3650" placeholder="默认" /></div>
+        <button class="btn primary" type="submit">创建用户</button>
+      </form>
+      ${state.createdUser ? `
+        <div class="msg ok" style="margin-top:12px">
+          已创建用户 ${esc(state.createdUser.username)}${state.createdUser.initialPassword ? `，初始密码：<span class="mono">${esc(state.createdUser.initialPassword)}</span>（请立即保存）` : ''}
+        </div>
+      ` : ''}
+    </div>
+    <div class="card table-wrap">
+      <table>
+        <thead><tr><th>用户名</th><th>显示名</th><th>角色</th><th>状态</th><th>当前权益</th><th>到期时间</th><th>操作</th></tr></thead>
+        <tbody>
+          ${state.adminUsers.map((user) => `
+            <tr>
+              <td><b>${esc(user.username)}</b><div class="muted small mono">${esc(user.id)}</div></td>
+              <td>${esc(user.displayName || '-')}</td>
+              <td>${esc(roleLabel(user.role))}</td>
+              <td>${user.status === 'active' ? '<span class="badge green">正常</span>' : '<span class="badge red">已禁用</span>'}</td>
+              <td>${statusBadge(user.entitlement)} ${esc(user.entitlement?.planName || '')}</td>
+              <td>${esc(user.entitlement?.expiresAt ? fmtDate(user.entitlement.expiresAt) : '-')}</td>
+              <td>
+                <div class="actions-row">
+                  <button class="btn small primary" data-grant-user="${esc(user.id)}">开通/延期</button>
+                  <button class="btn small" data-reset-user="${esc(user.id)}">重置密码</button>
+                  <button class="btn small ${user.status === 'active' ? 'danger' : ''}" data-toggle-user="${esc(user.id)}" data-status="${user.status === 'active' ? 'disabled' : 'active'}">${user.status === 'active' ? '禁用' : '启用'}</button>
+                </div>
+              </td>
+            </tr>
+          `).join('')}
+        </tbody>
+      </table>
+    </div>
+  `;
+}
+
+function renderAdminOrders() {
+  return `
+    <div class="page-head">
+      <div><h2>订单管理</h2><p>确认线下收款后点击“标记已支付”，系统自动给用户开通/顺延订阅。</p></div>
+      <button class="btn" data-action="reload">刷新</button>
+    </div>
+    <div class="card table-wrap">
+      ${state.adminOrders.length ? `
+        <table>
+          <thead><tr><th>订单号</th><th>用户</th><th>套餐</th><th>时长</th><th>金额</th><th>状态</th><th>创建时间</th><th>操作</th></tr></thead>
+          <tbody>
+            ${state.adminOrders.map((order) => `
+              <tr>
+                <td class="mono">${esc(order.id)}</td>
+                <td>${esc(order.username || order.userId)}</td>
+                <td>${esc(order.planName || order.planId)}</td>
+                <td>${esc(order.durationLabel)}（${order.days} 天）</td>
+                <td>${esc(fmtMoney(order.amountCents))}</td>
+                <td>${orderStatusBadge(order.status)}</td>
+                <td>${esc(fmtDate(order.createdAt))}</td>
+                <td>
+                  ${order.status === 'pending' ? `
+                    <div class="actions-row">
+                      <button class="btn small primary" data-pay-order="${esc(order.id)}">标记已支付</button>
+                      <button class="btn small danger" data-cancel-order="${esc(order.id)}">取消</button>
+                    </div>
+                  ` : `<span class="muted small">${esc(order.paidAt ? '已处理 ' + fmtDate(order.paidAt) : '-')}</span>`}
+                </td>
+              </tr>
+            `).join('')}
+          </tbody>
+        </table>
+      ` : '<div class="empty">暂无订单</div>'}
+    </div>
+  `;
+}
+
+function renderAdminPlans() {
+  return `
+    <div class="page-head">
+      <div><h2>套餐管理</h2><p>修改套餐名称、能力、配额和各时长价格；配置即时生效。</p></div>
+    </div>
+    ${state.adminPlans.map((plan) => `
+      <div class="card">
+        <form data-plan-form="${esc(plan.id)}">
+          <div class="form-row" style="margin-bottom:10px">
+            <div class="field" style="flex:1;min-width:180px"><label>套餐名称</label><input type="text" name="name" value="${esc(plan.name)}" required /></div>
+            <div class="field" style="flex:2;min-width:240px"><label>描述</label><input type="text" name="description" value="${esc(plan.description || '')}" /></div>
+            <div class="field"><label>客户端上限</label><input type="number" name="maxClients" min="0" value="${esc(plan.limits?.maxClients ?? 0)}" /></div>
+            <div class="field"><label>并发任务</label><input type="number" name="maxConcurrentJobs" min="0" value="${esc(plan.limits?.maxConcurrentJobs ?? 0)}" /></div>
+            <label style="display:flex;align-items:center;gap:6px;font-size:13px;margin-bottom:9px"><input type="checkbox" name="enabled" ${plan.enabled !== false ? 'checked' : ''} /> 启用</label>
+            <button class="btn primary" type="submit">保存</button>
+          </div>
+          <div style="margin-bottom:12px">
+            <div class="muted small" style="margin-bottom:6px">包含能力</div>
+            <div class="checkbox-grid">
+              ${state.adminCatalog.map((cap) => `
+                <label><input type="checkbox" name="cap" value="${esc(cap.id)}" ${plan.capabilities.includes(cap.id) ? 'checked' : ''} /> ${esc(cap.name)} <span class="muted small">${esc(cap.id)}</span></label>
+              `).join('')}
+            </div>
+          </div>
+          <div>
+            <div class="muted small" style="margin-bottom:6px">订阅时长与价格（人民币元）</div>
+            <div class="form-row">
+              ${plan.durations.map((dur) => `
+                <div class="field">
+                  <label>${esc(dur.label)}（${dur.days} 天）</label>
+                  <input class="price-input" type="number" step="0.01" min="0" name="price_${esc(dur.id)}" value="${(dur.priceCents / 100).toFixed(2)}" />
+                </div>
+              `).join('')}
+            </div>
+          </div>
+        </form>
+      </div>
+    `).join('')}
+  `;
+}
+
+function renderAdminCodes() {
+  return `
+    <div class="page-head">
+      <div><h2>兑换码</h2><p>生成一次性/多次兑换码，发给用户后可立即开通对应套餐时长。</p></div>
+      <button class="btn" data-action="reload">刷新</button>
+    </div>
+    <div class="card">
+      <h3>生成兑换码</h3>
+      <form id="create-code-form" class="form-row">
+        <div class="field"><label>套餐</label><select name="planId">${state.plans.map((p) => `<option value="${esc(p.id)}">${esc(p.name)}</option>`).join('')}</select></div>
+        <div class="field"><label>时长</label><select name="durationId">${state.durations.map((d) => `<option value="${esc(d.id)}">${esc(d.label)}（${d.days} 天）</option>`).join('')}</select></div>
+        <div class="field"><label>最多使用次数</label><input type="number" name="maxUses" min="1" value="1" /></div>
+        <div class="field"><label>有效期天数（留空永不过期）</label><input type="number" name="expiresInDays" min="1" placeholder="例如 30" /></div>
+        <div class="field"><label>备注</label><input type="text" name="note" placeholder="可选" /></div>
+        <button class="btn primary" type="submit">生成</button>
+      </form>
+      ${state.generatedCode ? `
+        <div class="copy-box">
+          <div class="row"><b>新兑换码</b><button class="btn small" data-copy="#generated-code">复制</button></div>
+          <div id="generated-code" class="token-box mono">${esc(state.generatedCode)}</div>
+        </div>
+      ` : ''}
+    </div>
+    <div class="card table-wrap">
+      <table>
+        <thead><tr><th>前缀</th><th>套餐</th><th>时长</th><th>使用情况</th><th>有效期</th><th>创建时间</th><th>备注</th></tr></thead>
+        <tbody>
+          ${state.codes.map((code) => `
+            <tr>
+              <td class="mono">${esc(code.codePrefix)}…</td>
+              <td>${esc(code.planId)}</td>
+              <td>${esc(code.durationLabel)}（${code.days} 天）</td>
+              <td>${code.usedCount} / ${code.maxUses}</td>
+              <td>${esc(code.expiresAt ? fmtDate(code.expiresAt) : '永不过期')}</td>
+              <td>${esc(fmtDate(code.createdAt))}</td>
+              <td>${esc(code.note || '-')}</td>
+            </tr>
+          `).join('') || '<tr><td colspan="7" class="empty">暂无兑换码</td></tr>'}
+        </tbody>
+      </table>
+    </div>
+  `;
+}
+
+function renderAdminSettings() {
+  const s = state.adminSettings || {};
+  return `
+    <div class="page-head"><div><h2>系统设置</h2><p>试用时长、凭证有效期等全局配置。</p></div></div>
+    <div class="card">
+      <form id="settings-form" class="grid-2">
+        <div class="field"><label>新用户默认试用天数</label><input type="number" name="trialDays" min="0" max="3650" value="${esc(s.trialDays ?? 7)}" /></div>
+        <div class="field"><label>试用套餐</label><select name="trialPlanId">${state.plans.map((p) => `<option value="${esc(p.id)}" ${s.trialPlanId === p.id ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}</select></div>
+        <div class="field"><label>访问凭证有效期（秒）</label><input type="number" name="tokenTtlSec" min="30" value="${esc(s.tokenTtlSec ?? 3600)}" /></div>
+        <div class="field"><label>登录会话有效期（秒）</label><input type="number" name="sessionTtlSec" min="30" value="${esc(s.sessionTtlSec ?? 604800)}" /></div>
+        <div class="field"><label>忽略/安装注册凭证有效期（秒）</label><input type="number" name="enrollmentTtlSec" min="30" value="${esc(s.enrollmentTtlSec ?? 86400)}" /></div>
+        <div class="field" style="justify-content:flex-end"><button class="btn primary" type="submit">保存设置</button></div>
+      </form>
+    </div>
+  `;
+}
+
+function renderAdminAudit() {
+  return `
+    <div class="page-head">
+      <div><h2>审计日志</h2><p>最近 200 条账号、订单、套餐和令牌操作记录。</p></div>
+      <button class="btn" data-action="reload">刷新</button>
+    </div>
+    <div class="card table-wrap">
+      ${state.audit.length ? `
+        <table>
+          <thead><tr><th>时间</th><th>动作</th><th>摘要</th></tr></thead>
+          <tbody>
+            ${state.audit.map((row) => `
+              <tr>
+                <td>${esc(fmtDate(row.ts))}</td>
+                <td class="mono">${esc(row.action)}</td>
+                <td class="mono">${esc(JSON.stringify(Object.fromEntries(Object.entries(row).filter(([k]) => !['ts','action'].includes(k)))))}</td>
+              </tr>
+            `).join('')}
+          </tbody>
+        </table>
+      ` : '<div class="empty">暂无审计记录</div>'}
+    </div>
+  `;
+}
+
+function renderContent() {
+  switch (state.activeTab) {
+    case 'orders': return renderOrders();
+    case 'admin-users': return renderAdminUsers();
+    case 'admin-orders': return renderAdminOrders();
+    case 'admin-plans': return renderAdminPlans();
+    case 'admin-codes': return renderAdminCodes();
+    case 'admin-settings': return renderAdminSettings();
+    case 'admin-audit': return renderAdminAudit();
+    default: return renderOverview();
+  }
+}
+
+function render() {
+  const app = $('#app');
+  if (state.loading) {
+    app.innerHTML = '<div class="boot">正在加载...</div>';
+    return;
+  }
+  if (!state.user) {
+    app.innerHTML = renderLogin();
+    return;
+  }
+  app.innerHTML = `
+    <header class="header">
+      <div class="brand">
+        <div class="brand-logo">O</div>
+        <div>
+          <h1 style="font-size:17px">Ops Hub 账号中心</h1>
+          <p>用户管理与订阅计费</p>
+        </div>
+      </div>
+      <div class="header-right">
+        <div class="user-chip">
+          <span>${esc(state.user.displayName || state.user.username)}</span>
+          <span class="role">${esc(roleLabel(state.user.role))}</span>
+        </div>
+        <button class="btn small" data-action="logout">退出</button>
+      </div>
+    </header>
+    <div class="layout">
+      ${renderNav()}
+      <main class="content">${renderContent()}</main>
+    </div>
+  `;
+}
+
+async function switchTab(tab) {
+  state.activeTab = tab;
+  if (tab === 'orders') {
+    try { await refreshOrders(); } catch (error) { toast(error.message, 'error'); }
+  } else if (tab.startsWith('admin-')) {
+    try { await refreshAdminData(tab); } catch (error) { toast(error.message, 'error'); }
+  }
+  render();
+}
+
+async function reloadCurrent() {
+  try {
+    await refreshMe();
+    await loadBase();
+    if (state.activeTab === 'orders') await refreshOrders();
+    else if (state.activeTab.startsWith('admin-')) {
+      await refreshAdminData(state.activeTab);
+      if (state.activeTab === 'admin-codes') await loadBase();
+    }
+  } catch (error) {
+    toast(error.message, 'error');
+  }
+  render();
+}
+
+async function postLogin(username, password) {
+  state.authError = '';
+  try {
+    const data = await api('auth/login', { method: 'POST', body: { username, password } });
+    state.user = data.user;
+    state.entitlement = data.entitlement;
+    await loadBase();
+    state.activeTab = 'overview';
+    render();
+  } catch (error) {
+    state.authError = error.message;
+    render();
+  }
+}
+
+function openModal({ title, fields, submitText = '确定', danger = false, onSubmit }) {
+  const mask = document.createElement('div');
+  mask.className = 'modal-mask';
+  const fieldsHtml = fields.map((f) => {
+    if (f.type === 'select') {
+      return `<div class="field"><label>${esc(f.label)}</label><select name="${esc(f.name)}">${(f.options || []).map((o) => `<option value="${esc(o.value)}" ${String(o.value) === String(f.value ?? '') ? 'selected' : ''}>${esc(o.label)}</option>`).join('')}</select></div>`;
+    }
+    if (f.type === 'textarea') {
+      return `<div class="field"><label>${esc(f.label)}</label><textarea name="${esc(f.name)}" rows="${f.rows || 4}">${esc(f.value ?? '')}</textarea></div>`;
+    }
+    return `<div class="field"><label>${esc(f.label)}</label><input type="${esc(f.type || 'text')}" name="${esc(f.name)}" value="${esc(f.value ?? '')}" ${f.required ? 'required' : ''} ${f.min !== undefined ? `min="${f.min}"` : ''} ${f.max !== undefined ? `max="${f.max}"` : ''} placeholder="${esc(f.placeholder || '')}" /></div>`;
+  }).join('');
+  mask.innerHTML = `
+    <div class="modal">
+      <h3>${esc(title)}</h3>
+      <form>
+        ${fieldsHtml}
+        <div class="modal-actions">
+          <button type="button" class="btn" data-cancel>取消</button>
+          <button type="submit" class="btn ${danger ? 'danger' : 'primary'}">${esc(submitText)}</button>
+        </div>
+      </form>
+    </div>
+  `;
+  document.body.appendChild(mask);
+  const close = () => mask.remove();
+  mask.querySelector('[data-cancel]').addEventListener('click', close);
+  mask.addEventListener('click', (event) => { if (event.target === mask) close(); });
+  mask.querySelector('form').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const fd = new FormData(event.target);
+    const values = {};
+    for (const f of fields) values[f.name] = fd.get(f.name);
+    try {
+      await onSubmit(values);
+      close();
+    } catch (error) {
+      toast(error.message, 'error');
+    }
+  });
+}
+
+async function copyFromSelector(selector) {
+  const el = document.querySelector(selector);
+  if (!el) return;
+  const text = el.textContent || '';
+  try {
+    await navigator.clipboard.writeText(text);
+    toast('已复制');
+  } catch {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand('copy');
+    ta.remove();
+    toast('已复制');
+  }
+}
+
+// 全局点击委托
+$('#app').addEventListener('click', async (event) => {
+  const tabBtn = event.target.closest('[data-tab]');
+  if (tabBtn) {
+    await switchTab(tabBtn.dataset.tab);
+    return;
+  }
+  const copyBtn = event.target.closest('[data-copy]');
+  if (copyBtn) {
+    await copyFromSelector(copyBtn.dataset.copy);
+    return;
+  }
+  const buyBtn = event.target.closest('[data-buy-plan]');
+  if (buyBtn) {
+    buyBtn.disabled = true;
+    try {
+      const data = await api('orders', { method: 'POST', body: { planId: buyBtn.dataset.buyPlan, durationId: buyBtn.dataset.buyDuration } });
+      toast(data.message || '订单已创建');
+      state.activeTab = 'orders';
+      await refreshOrders();
+      render();
+    } catch (error) {
+      toast(error.message, 'error');
+      buyBtn.disabled = false;
+    }
+    return;
+  }
+  const action = event.target.closest('[data-action]')?.dataset.action;
+  if (action === 'logout') {
+    try { await api('auth/logout', { method: 'POST' }); } catch { /* ignore */ }
+    state.user = null;
+    state.entitlement = null;
+    state.activeTab = 'overview';
+    state.tokenData = null;
+    state.enrollData = null;
+    render();
+    return;
+  }
+  if (action === 'reload') {
+    await reloadCurrent();
+    return;
+  }
+  if (action === 'get-token') {
+    try {
+      state.tokenData = await api('token', { method: 'POST' });
+      render();
+    } catch (error) {
+      toast(error.message, 'error');
+    }
+    return;
+  }
+  if (action === 'get-enroll') {
+    try {
+      state.enrollData = await api('enrollment-token', { method: 'POST' });
+      render();
+    } catch (error) {
+      toast(error.message, 'error');
+    }
+    return;
+  }
+  if (action === 'redeem') {
+    const input = $('#redeem-code');
+    const code = input?.value.trim();
+    if (!code) return toast('请输入兑换码', 'warn');
+    try {
+      const data = await api('redeem', { method: 'POST', body: { code } });
+      toast('兑换成功，订阅已更新');
+      await refreshMe();
+      await loadBase();
+      render();
+    } catch (error) {
+      toast(error.message, 'error');
+    }
+    return;
+  }
+  const grantBtn = event.target.closest('[data-grant-user]');
+  if (grantBtn) {
+    const user = state.adminUsers.find((u) => u.id === grantBtn.dataset.grantUser);
+    if (!user) return;
+    openModal({
+      title: `开通/延期：${user.username}`,
+      fields: [
+        { name: 'planId', label: '套餐', type: 'select', options: state.plans.map((p) => ({ value: p.id, label: p.name })), value: state.plans[0]?.id },
+        { name: 'days', label: '增加天数', type: 'number', value: 30, min: 1, max: 3650, required: true },
+        { name: 'note', label: '备注', type: 'text', value: '' },
+      ],
+      submitText: '确认开通',
+      onSubmit: async (values) => {
+        await api(`admin/users/${encodeURIComponent(user.id)}/grant`, { method: 'POST', body: { planId: values.planId, days: Number(values.days), note: values.note } });
+        toast('已更新订阅');
+        await refreshAdminData('admin-users');
+        render();
+      },
+    });
+    return;
+  }
+  const resetBtn = event.target.closest('[data-reset-user]');
+  if (resetBtn) {
+    const user = state.adminUsers.find((u) => u.id === resetBtn.dataset.resetUser);
+    if (!user) return;
+    openModal({
+      title: `重置密码：${user.username}`,
+      fields: [{ name: 'password', label: '新密码（留空自动生成）', type: 'text', value: '' }],
+      submitText: '重置',
+      danger: true,
+      onSubmit: async (values) => {
+        const data = await api(`admin/users/${encodeURIComponent(user.id)}/reset-password`, { method: 'POST', body: { password: values.password } });
+        toast(data.initialPassword ? `新密码：${data.initialPassword}` : '密码已重置');
+        await refreshAdminData('admin-users');
+        render();
+      },
+    });
+    return;
+  }
+  const toggleBtn = event.target.closest('[data-toggle-user]');
+  if (toggleBtn) {
+    try {
+      await api(`admin/users/${encodeURIComponent(toggleBtn.dataset.toggleUser)}`, { method: 'PATCH', body: { status: toggleBtn.dataset.status } });
+      toast(toggleBtn.dataset.status === 'active' ? '已启用' : '已禁用');
+      await refreshAdminData('admin-users');
+      render();
+    } catch (error) {
+      toast(error.message, 'error');
+    }
+    return;
+  }
+  const payBtn = event.target.closest('[data-pay-order]');
+  if (payBtn) {
+    openModal({
+      title: '标记订单已支付',
+      fields: [{ name: 'note', label: '备注（支付方式/流水号）', type: 'text', value: '' }],
+      submitText: '确认已收款',
+      onSubmit: async (values) => {
+        await api(`admin/orders/${encodeURIComponent(payBtn.dataset.payOrder)}/pay`, { method: 'POST', body: { note: values.note } });
+        toast('订单已支付，订阅已开通');
+        await refreshAdminData('admin-orders');
+        render();
+      },
+    });
+    return;
+  }
+  const cancelBtn = event.target.closest('[data-cancel-order]');
+  if (cancelBtn) {
+    try {
+      await api(`admin/orders/${encodeURIComponent(cancelBtn.dataset.cancelOrder)}/cancel`, { method: 'POST', body: {} });
+      toast('订单已取消');
+      await refreshAdminData('admin-orders');
+      render();
+    } catch (error) {
+      toast(error.message, 'error');
+    }
+  }
+});
+
+// 全局表单提交委托
+$('#app').addEventListener('submit', async (event) => {
+  const form = event.target;
+  if (form.id === 'login-form') {
+    event.preventDefault();
+    const fd = new FormData(form);
+    await postLogin(fd.get('username'), fd.get('password'));
+    return;
+  }
+  if (form.id === 'create-user-form') {
+    event.preventDefault();
+    const fd = new FormData(form);
+    try {
+      const body = {
+        username: fd.get('username'),
+        displayName: fd.get('displayName'),
+        role: fd.get('role'),
+        password: fd.get('password') || undefined,
+      };
+      const trial = fd.get('trialDays');
+      if (trial !== '' && trial !== null) body.trialDays = Number(trial);
+      const data = await api('admin/users', { method: 'POST', body });
+      state.createdUser = { username: data.user.username, initialPassword: data.initialPassword || '' };
+      form.reset();
+      await refreshAdminData('admin-users');
+      render();
+    } catch (error) {
+      toast(error.message, 'error');
+    }
+    return;
+  }
+  if (form.dataset.planForm) {
+    event.preventDefault();
+    const planId = form.dataset.planForm;
+    const fd = new FormData(form);
+    const existing = state.adminPlans.find((p) => p.id === planId);
+    if (!existing) return;
+    const patch = {
+      name: fd.get('name'),
+      description: fd.get('description'),
+      enabled: form.querySelector('[name="enabled"]').checked,
+      capabilities: [...form.querySelectorAll('[name="cap"]:checked')].map((el) => el.value),
+      limits: {
+        maxClients: Number(fd.get('maxClients')),
+        maxConcurrentJobs: Number(fd.get('maxConcurrentJobs')),
+      },
+      durations: existing.durations.map((dur) => ({
+        id: dur.id,
+        priceCents: Math.round(Number(fd.get(`price_${dur.id}`)) * 100),
+      })),
+    };
+    try {
+      await api(`admin/plans/${encodeURIComponent(planId)}`, { method: 'PUT', body: patch });
+      toast('套餐已保存');
+      await refreshAdminData('admin-plans');
+      await loadBase();
+      render();
+    } catch (error) {
+      toast(error.message, 'error');
+    }
+    return;
+  }
+  if (form.id === 'create-code-form') {
+    event.preventDefault();
+    const fd = new FormData(form);
+    try {
+      const data = await api('admin/redemption-codes', {
+        method: 'POST',
+        body: {
+          planId: fd.get('planId'),
+          durationId: fd.get('durationId'),
+          maxUses: Number(fd.get('maxUses') || 1),
+          expiresInDays: fd.get('expiresInDays') ? Number(fd.get('expiresInDays')) : undefined,
+          note: fd.get('note') || '',
+        },
+      });
+      state.generatedCode = data.code;
+      await refreshAdminData('admin-codes');
+      render();
+    } catch (error) {
+      toast(error.message, 'error');
+    }
+    return;
+  }
+  if (form.id === 'settings-form') {
+    event.preventDefault();
+    const fd = new FormData(form);
+    try {
+      await api('admin/settings', {
+        method: 'PUT',
+        body: {
+          trialDays: Number(fd.get('trialDays')),
+          trialPlanId: fd.get('trialPlanId'),
+          tokenTtlSec: Number(fd.get('tokenTtlSec')),
+          sessionTtlSec: Number(fd.get('sessionTtlSec')),
+          enrollmentTtlSec: Number(fd.get('enrollmentTtlSec')),
+        },
+      });
+      toast('设置已保存');
+      await refreshAdminData('admin-settings');
+      await loadBase();
+      render();
+    } catch (error) {
+      toast(error.message, 'error');
+    }
+  }
+});
+
+boot();

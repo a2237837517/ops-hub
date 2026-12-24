@@ -1,0 +1,11 @@
+{
+  "name": "ops-accounts",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Optional standalone accounts + billing module for Ops Hub",
+  "scripts": {
+    "start": "node index.js",
+    "test": "node --test test/*.test.js"
+  }
+}

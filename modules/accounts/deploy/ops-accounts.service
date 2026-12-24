@@ -1,0 +1,17 @@
+[Unit]
+Description=Ops Hub Accounts (users + billing)
+After=network.target
+
+[Service]
+Type=simple
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/opt/ops-accounts
+ExecStart=/home/ubuntu/.nvm/versions/node/v22.23.2/bin/node /opt/ops-accounts/backend/index.js --config /opt/ops-accounts/config.json
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

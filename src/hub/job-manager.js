@@ -132,6 +132,7 @@ export class JobManager extends EventEmitter {
     const job = {
       id: jobId,
       clientId,
+      ownerId: agent.ownerId ?? null,
       clientName: agent.displayName || agent.name || agent.hostname || clientId,
       command: command || scriptFile,
       ...(scriptFile ? { scriptFile } : {}),

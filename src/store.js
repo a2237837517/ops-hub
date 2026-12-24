@@ -19,6 +19,7 @@ export class Store {
       jobs: {},
       transfers: {},
       revoked: {},
+      usedEnrollmentJtis: {},
     };
     this.saveTimer = null;
     this.load();
@@ -33,6 +34,7 @@ export class Store {
         jobs: loaded.jobs || {},
         transfers: loaded.transfers || {},
         revoked: loaded.revoked || {},
+        usedEnrollmentJtis: loaded.usedEnrollmentJtis || {},
       };
     }
     // Hub 重启后所有 agent 都先视为离线，等 hello 再上线。
@@ -147,6 +149,30 @@ export class Store {
     return Boolean(this.state.revoked[id]);
   }
 
+  isEnrollmentJtiUsed(jti) {
+    if (!jti) return false;
+    const table = this.state.usedEnrollmentJtis || {};
+    const exp = Number(table[jti]);
+    if (exp && exp * 1000 < Date.now()) {
+      delete table[jti];
+      return false;
+    }
+    return Boolean(table[jti]);
+  }
+
+  useEnrollmentJti(jti, expSec) {
+    if (!jti) return false;
+    if (this.isEnrollmentJtiUsed(jti)) return false;
+    if (!this.state.usedEnrollmentJtis) this.state.usedEnrollmentJtis = {};
+    this.state.usedEnrollmentJtis[jti] = Number(expSec) || Math.floor(Date.now() / 1000) + 86400;
+    const now = Math.floor(Date.now() / 1000);
+    for (const [key, value] of Object.entries(this.state.usedEnrollmentJtis)) {
+      if (Number(value) < now) delete this.state.usedEnrollmentJtis[key];
+    }
+    this.save();
+    return true;
+  }
+
   // ---------- jobs ----------
   createJob(job) {
     this.state.jobs[job.id] = job;
@@ -166,10 +192,11 @@ export class Store {
     return job;
   }
 
-  listJobs({ clientId, status, limit = 100 } = {}) {
+  listJobs({ clientId, status, limit = 100, filterFn = null } = {}) {
     let jobs = Object.values(this.state.jobs);
     if (clientId) jobs = jobs.filter((j) => j.clientId === clientId);
     if (status) jobs = jobs.filter((j) => j.status === status);
+    if (typeof filterFn === 'function') jobs = jobs.filter(filterFn);
     return jobs
       .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)))
       .slice(0, limit);

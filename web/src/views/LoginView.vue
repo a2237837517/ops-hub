@@ -33,6 +33,7 @@ import { ref } from 'vue';
 import { CloudServerOutlined } from '@ant-design/icons-vue';
 import { auth, clearToken, setToken } from '../stores/auth.js';
 import { api } from '../api/http.js';
+import { setEnabledModuleIds } from '../modules/index.js';
 
 const tokenInput = ref('');
 const loading = ref(false);
@@ -44,7 +45,14 @@ async function submit() {
   setToken(token);
   try {
     await api('/api/auth/check');
+    try {
+      const me = await api('/api/me');
+      setEnabledModuleIds(Array.isArray(me.modules) ? me.modules : null);
+    } catch {
+      setEnabledModuleIds(null);
+    }
   } catch (error) {
+    setEnabledModuleIds(null);
     clearToken(error?.status === 401 ? 'Token 无效' : error.message || '登录失败');
   } finally {
     loading.value = false;

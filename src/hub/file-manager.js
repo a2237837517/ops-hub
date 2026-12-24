@@ -165,6 +165,7 @@ export class FileManager {
     const transfer = {
       id: transferId,
       clientId,
+      ownerId: this.store.getAgent(clientId)?.ownerId ?? null,
       direction: 'upload',
       localPath: local,
       remotePath,
@@ -291,6 +292,7 @@ export class FileManager {
     const transfer = {
       id: transferId,
       clientId,
+      ownerId: this.store.getAgent(clientId)?.ownerId ?? null,
       direction: 'download',
       remotePath,
       localPath: target,

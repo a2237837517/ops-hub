@@ -598,6 +598,17 @@ Log/file content is treated as **untrusted data**. Tool descriptions warn the mo
 
 ---
 
+## Accounts / Billing Module (optional)
+
+`modules/accounts/` is a standalone user-management + subscription/billing service with a separate frontend and backend (zero npm dependencies, Node 20+). It integrates with the core via signed Ed25519 capability/enrollment tokens:
+
+- Core keeps all original capabilities and legacy `adminToken` / `mcpToken` / `enrollmentToken`.
+- Legacy installs keep working and produce agents with `ownerId=null` (system-owned, visible only to the core admin token).
+- Signed enrollment tokens bind a client to a user `ownerId`; ordinary users only see their own clients, while the platform admin still sees everything.
+- Enable it in the core config with `accounts.enabled=true` + the accounts public key; when disabled the core behaves exactly as before.
+
+See `modules/accounts/README.md` for running/deploying and API details.
+
 ## Security Model
 
 This project is C2-shaped by design: an agent that accepts commands and transfers files. Treat it as security-sensitive infrastructure.

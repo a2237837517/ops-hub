@@ -42,11 +42,13 @@
   "scripts": {
     "start": "node index.js serve",
     "dev": "node index.js serve --config config.local.json",
-    "test": "node --test tests/*.test.js",
+    "test": "node --test tests/*.test.js modules/accounts/backend/test/*.test.js",
     "check": "node --check index.js && find src -name '*.js' -print0 | xargs -0 -n1 node --check",
     "web:install": "npm --prefix web install",
     "web:build": "npm --prefix web run build",
-    "web:dev": "npm --prefix web run dev"
+    "web:dev": "npm --prefix web run dev",
+    "accounts:test": "node --test modules/accounts/backend/test/*.test.js",
+    "accounts:start": "node modules/accounts/backend/index.js --config modules/accounts/config.json"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
