@@ -870,6 +870,7 @@ function render() {
           <span>${esc(state.user.displayName || state.user.username)}</span>
           <span class="role">${esc(roleLabel(state.user.role))}</span>
         </div>
+        <button class="btn small" data-action="change-password">改密</button>
         <button class="btn small" data-action="logout">退出</button>
       </div>
     </header>
@@ -1113,6 +1114,24 @@ $('#app').addEventListener('click', async (event) => {
     return;
   }
   const action = event.target.closest('[data-action]')?.dataset.action;
+  if (action === 'change-password') {
+    openModal({
+      title: '修改密码',
+      fields: [
+        { name: 'currentPassword', label: '当前密码', type: 'password', value: '', required: true },
+        { name: 'newPassword', label: '新密码（至少 8 位）', type: 'password', value: '', required: true },
+      ],
+      submitText: '保存',
+      onSubmit: async (values) => {
+        await api('auth/change-password', {
+          method: 'POST',
+          body: { currentPassword: values.currentPassword, newPassword: values.newPassword },
+        });
+        toast('密码已修改');
+      },
+    });
+    return;
+  }
   if (action === 'logout') {
     try { await api('auth/logout', { method: 'POST' }); } catch { /* ignore */ }
     closeWechatModal();
