@@ -25,7 +25,7 @@ a:hover { text-decoration: underline; }
 .brand p { margin: 3px 0 0; color: var(--muted); font-size: 13px; }
 .field { display: flex; flex-direction: column; gap: 6px; margin-bottom: 14px; }
 .field label { color: var(--muted); font-size: 13px; }
-input[type="text"], input[type="password"], input[type="number"], select, textarea {
+input[type="text"], input[type="password"], input[type="number"], input[type="email"], input[type="url"], select, textarea {
   background: #0d141c; color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 9px 11px; outline: none;
 }
 input:focus, select:focus, textarea:focus { border-color: var(--accent); box-shadow: 0 0 0 2px rgba(63,182,255,.15); }
@@ -53,6 +53,8 @@ textarea { resize: vertical; width: 100%; font-family: ui-monospace, SFMono-Regu
 .page-head h2 { margin: 0; font-size: 20px; }
 .page-head p { margin: 4px 0 0; color: var(--muted); font-size: 13px; }
 .card { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 16px; }
+#settings-form .card { margin-bottom: 14px; }
+#wechat-qr svg { width: 240px; height: 240px; display: block; }
 .card h3 { margin: 0 0 12px; font-size: 15px; }
 .card-sub { color: var(--muted); font-size: 12px; margin: -6px 0 12px; }
 .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 14px; }

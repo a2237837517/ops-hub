@@ -1,5 +1,13 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import { sendMail, isEmailConfigured } from './mailer.js';
+import {
+  isWechatPayConfigured,
+  createWechatNativeOrder,
+  queryWechatOrder,
+  verifyWechatNotify,
+  decryptWechatResource,
+} from './wechat-pay.js';
 import { CATALOG, CAPABILITY_IDS, DURATIONS } from './catalog.js';
 import {
   hashPassword,
@@ -28,12 +36,26 @@ function apiError(status, message, code = '', extra = {}) {
   return Object.assign(new Error(message), { status, code, ...extra });
 }
 
+function normalizeEmail(value) {
+  return String(value || '').trim().toLowerCase();
+}
+
+function validateEmail(value) {
+  const email = normalizeEmail(value);
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 200) {
+    throw apiError(400, '邮箱格式不正确');
+  }
+  return email;
+}
+
 export class AccountsService {
   constructor({ config, store, keys, logger }) {
     this.config = config;
     this.store = store;
     this.keys = keys;
     this.logger = logger;
+    this.emailCodes = new Map();
+    this.emailRate = new Map();
   }
 
   get state() {
@@ -179,6 +201,7 @@ export class AccountsService {
     const out = {
       id: user.id,
       username: user.username,
+      email: user.email || '',
       displayName: user.displayName || user.username,
       role: user.role,
       status: user.status,
@@ -235,6 +258,11 @@ export class AccountsService {
       paidAt: order.paidAt || null,
       paidBy: order.paidBy || null,
       cancelledAt: order.cancelledAt || null,
+      paymentMethod: order.paymentMethod || 'manual',
+      wechatCodeUrl: order.wechatCodeUrl || '',
+      wechatPrepayAt: order.wechatPrepayAt || null,
+      transactionId: order.transactionId || null,
+      paymentError: order.paymentError || null,
       note: order.note || '',
     };
   }
@@ -263,6 +291,12 @@ export class AccountsService {
     return Object.values(this.state.users).find((user) => String(user.username).toLowerCase() === lower) || null;
   }
 
+  findUserByEmail(email) {
+    const lower = normalizeEmail(email);
+    if (!lower) return null;
+    return Object.values(this.state.users).find((user) => normalizeEmail(user.email) === lower) || null;
+  }
+
   getUser(id) {
     return this.state.users[id] || null;
   }
@@ -270,6 +304,8 @@ export class AccountsService {
   createUser(admin, input = {}) {
     const username = validateUsername(input.username);
     if (this.findUserByUsername(username)) throw apiError(409, '用户名已存在');
+    const email = input.email ? validateEmail(input.email) : '';
+    if (email && this.findUserByEmail(email)) throw apiError(409, '邮箱已被使用');
     const role = input.role === 'admin' ? 'admin' : 'user';
     let password = String(input.password || '');
     if (!password) {
@@ -287,6 +323,7 @@ export class AccountsService {
     const user = {
       id: randomId('usr'),
       username,
+      email,
       displayName: String(input.displayName || username).trim().slice(0, 80),
       passwordHash: hashPassword(password),
       role,
@@ -305,12 +342,113 @@ export class AccountsService {
     return { user, initialPassword: input.password ? '' : password };
   }
 
-  authenticate(username, password) {
-    const user = this.findUserByUsername(username);
+  authenticate(identifier, password) {
+    const text = String(identifier || '').trim();
+    const user = this.findUserByUsername(text) || this.findUserByEmail(text);
     if (!user) return null;
     if (user.status !== 'active') return null;
     if (!verifyPassword(password, user.passwordHash)) return null;
     return user;
+  }
+
+  // ---------- registration with email code ----------
+  getPublicAuthConfig() {
+    return {
+      registrationEnabled: Boolean(this.state.settings.registration?.enabled),
+      emailConfigured: isEmailConfigured(this.state.settings.email),
+      wechatPayConfigured: isWechatPayConfigured(this.state.settings.wechatPay),
+      trialDays: Number(this.state.settings.trialDays) || 0,
+    };
+  }
+
+  async requestRegisterCode(emailInput, ip = '') {
+    const reg = this.state.settings.registration || {};
+    if (!reg.enabled) throw apiError(403, '注册功能未开启', 'REGISTRATION_DISABLED');
+    const email = validateEmail(emailInput);
+    if (this.findUserByEmail(email)) throw apiError(409, '该邮箱已注册');
+    if (!isEmailConfigured(this.state.settings.email)) {
+      throw apiError(503, '管理员尚未配置邮件服务', 'EMAIL_NOT_CONFIGURED');
+    }
+    const now = Date.now();
+    const cooldown = Math.max(10, Number(reg.resendCooldownSec) || 60);
+    const maxPerHour = Math.max(1, Number(reg.maxCodesPerHour) || 5);
+    const history = (this.emailRate.get(email) || []).filter((ts) => now - ts < 3600_000);
+    const last = history[history.length - 1] || 0;
+    if (last && now - last < cooldown * 1000) {
+      const wait = Math.ceil((cooldown * 1000 - (now - last)) / 1000);
+      throw apiError(429, `请 ${wait} 秒后再发送`, 'RATE_LIMITED');
+    }
+    if (history.length >= maxPerHour) {
+      throw apiError(429, '该邮箱发送验证码次数过多，请稍后再试', 'RATE_LIMITED');
+    }
+    const ttl = Math.max(60, Math.min(3600, Number(reg.codeTtlSec) || 600));
+    const code = String(crypto.randomInt(100000, 1000000));
+    const key = `register:${email}`;
+    this.emailCodes.set(key, {
+      codeHash: sha256Hex(`${code}:${email}`),
+      expiresAt: nowSec() + ttl,
+      attempts: 0,
+      sentAt: now,
+      ip,
+    });
+    history.push(now);
+    this.emailRate.set(email, history);
+    const minutes = Math.max(1, Math.ceil(ttl / 60));
+    try {
+      await sendMail(this.state.settings.email, {
+        to: email,
+        subject: `Ops Hub 注册验证码：${code}`,
+        text: `你的 Ops Hub 注册验证码是：${code}\n${minutes} 分钟内有效，请不要转发给他人。`,
+        html: `<p>你的 Ops Hub 注册验证码是：</p><p style="font-size:26px;font-weight:700;letter-spacing:4px">${code}</p><p>${minutes} 分钟内有效，请不要转发给他人。</p>`,
+      });
+    } catch (error) {
+      this.emailCodes.delete(key);
+      throw apiError(502, `发送验证码失败: ${error.message}`, 'EMAIL_SEND_FAILED');
+    }
+    this.store.audit('auth.register_code_sent', { email, ip });
+    return { expiresInSec: ttl, cooldownSec: cooldown };
+  }
+
+  verifyRegisterCode(emailInput, codeInput) {
+    const email = validateEmail(emailInput);
+    const key = `register:${email}`;
+    const record = this.emailCodes.get(key);
+    if (!record) throw apiError(400, '请先获取邮箱验证码', 'CODE_REQUIRED');
+    if (Number(record.expiresAt) <= nowSec()) {
+      this.emailCodes.delete(key);
+      throw apiError(400, '验证码已过期，请重新获取', 'CODE_EXPIRED');
+    }
+    if (record.attempts >= 6) {
+      this.emailCodes.delete(key);
+      throw apiError(429, '验证码尝试次数过多，请重新获取', 'CODE_TOO_MANY_ATTEMPTS');
+    }
+    record.attempts += 1;
+    const code = String(codeInput || '').trim();
+    if (!/^\d{6}$/.test(code) || sha256Hex(`${code}:${email}`) !== record.codeHash) {
+      throw apiError(400, '邮箱验证码错误', 'CODE_INVALID');
+    }
+    this.emailCodes.delete(key);
+    return email;
+  }
+
+  registerUser(input = {}) {
+    const reg = this.state.settings.registration || {};
+    if (!reg.enabled) throw apiError(403, '注册功能未开启', 'REGISTRATION_DISABLED');
+    const username = validateUsername(input.username);
+    if (this.findUserByUsername(username)) throw apiError(409, '用户名已存在');
+    const email = validateEmail(input.email);
+    if (this.findUserByEmail(email)) throw apiError(409, '该邮箱已注册');
+    validatePassword(input.password);
+    this.verifyRegisterCode(email, input.code);
+    const created = this.createUser(null, {
+      username,
+      email,
+      password: input.password,
+      displayName: input.displayName || username,
+      role: 'user',
+    });
+    this.store.audit('auth.register', { userId: created.user.id, username, email });
+    return created.user;
   }
 
   updateUser(admin, userId, patch = {}) {
@@ -318,6 +456,12 @@ export class AccountsService {
     if (!user) throw apiError(404, '用户不存在');
     if (patch.displayName !== undefined) {
       user.displayName = String(patch.displayName || user.username).trim().slice(0, 80);
+    }
+    if (patch.email !== undefined) {
+      const email = patch.email ? validateEmail(patch.email) : '';
+      const existing = email ? this.findUserByEmail(email) : null;
+      if (existing && existing.id !== user.id) throw apiError(409, '邮箱已被使用');
+      user.email = email;
     }
     if (patch.role !== undefined) {
       if (!['admin', 'user'].includes(patch.role)) throw apiError(400, '角色非法');
@@ -420,10 +564,13 @@ export class AccountsService {
   }
 
   // ---------- token contracts ----------
-  issueCapabilityToken(user) {
+  issueCapabilityToken(user, options = {}) {
     const now = nowSec();
     const ent = this.entitlementFor(user, now);
-    const ttl = Number(this.state.settings.tokenTtlSec) || this.config.auth.tokenTtlSec;
+    const overrideTtl = Number(options.ttlSec);
+    const ttl = overrideTtl > 0
+      ? overrideTtl
+      : (Number(this.state.settings.tokenTtlSec) || this.config.auth.tokenTtlSec);
     let exp = now + ttl;
     if (ent.expiresAt !== null && ent.expiresAt !== undefined) exp = Math.min(exp, Number(ent.expiresAt));
     let capabilities = ent.capabilities;
@@ -498,6 +645,107 @@ export class AccountsService {
     };
   }
 
+  // ---------- MCP keys / gateway ----------
+  getMcpGatewaySettings() {
+    const mg = this.state.settings.mcpGateway || {};
+    return {
+      enabled: mg.enabled !== false,
+      upstreamScheme: mg.upstreamScheme === 'http' ? 'http' : 'https',
+      upstreamDomain: String(mg.upstreamDomain || ''),
+      upstreamIp: String(mg.upstreamIp || ''),
+      upstreamPort: Number(mg.upstreamPort) || 443,
+      upstreamPath: String(mg.upstreamPath || '/mcp'),
+      publicUrl: String(mg.publicUrl || ''),
+      keyTtlSec: Number(mg.keyTtlSec) || 0,
+    };
+  }
+
+  publicMcpKey(record, now = nowSec()) {
+    return {
+      id: record.id,
+      keyPrefix: record.keyPrefix,
+      label: record.label || '',
+      createdAt: record.createdAt,
+      lastUsedAt: record.lastUsedAt || null,
+      expiresAt: record.expiresAt ? new Date(record.expiresAt * 1000).toISOString() : null,
+      revokedAt: record.revokedAt || null,
+      active: !record.revokedAt && (!record.expiresAt || Number(record.expiresAt) > now),
+    };
+  }
+
+  listMcpKeys(user) {
+    return Object.values(this.state.mcpKeys || {})
+      .filter((item) => item.userId === user.id)
+      .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)))
+      .map((item) => this.publicMcpKey(item));
+  }
+
+  createMcpKey(user, label = '') {
+    const now = nowSec();
+    const ent = this.entitlementFor(user, now);
+    if (!this.hasCapabilityInEntitlement(ent, 'mcp.invoke', now)) {
+      throw apiError(403, '当前账号未开通 MCP 接口调用能力', 'CAPABILITY_REQUIRED');
+    }
+    const cfg = this.getMcpGatewaySettings();
+    const raw = `opsmcp_${randomToken(32)}`;
+    const record = {
+      id: randomId('mcpkey'),
+      userId: user.id,
+      keyHash: sha256Hex(raw),
+      keyPrefix: raw.slice(0, 14),
+      label: String(label || '').slice(0, 60),
+      createdAt: nowIso(),
+      lastUsedAt: null,
+      expiresAt: cfg.keyTtlSec > 0 ? now + cfg.keyTtlSec : null,
+      revokedAt: null,
+    };
+    if (!this.state.mcpKeys) this.state.mcpKeys = {};
+    this.state.mcpKeys[record.id] = record;
+    this.store.save();
+    this.store.audit('mcp_key.create', { userId: user.id, keyId: record.id, expiresAt: record.expiresAt });
+    return { key: raw, record: this.publicMcpKey(record, now) };
+  }
+
+  revokeMcpKey(user, keyId) {
+    const record = this.state.mcpKeys?.[keyId];
+    if (!record || record.userId !== user.id) throw apiError(404, 'MCP Key 不存在');
+    if (!record.revokedAt) {
+      record.revokedAt = nowIso();
+      this.store.save();
+      this.store.audit('mcp_key.revoke', { userId: user.id, keyId: record.id });
+    }
+    return this.publicMcpKey(record);
+  }
+
+  authenticateMcpKey(rawKey) {
+    const raw = String(rawKey || '').trim();
+    if (!raw) throw apiError(401, '缺少 MCP Key', 'UNAUTHORIZED');
+    const hash = sha256Hex(raw);
+    const record = Object.values(this.state.mcpKeys || {}).find((item) => item.keyHash === hash);
+    if (!record) throw apiError(401, 'MCP Key 无效', 'INVALID_MCP_KEY');
+    if (record.revokedAt) throw apiError(401, 'MCP Key 已撤销', 'MCP_KEY_REVOKED');
+    const now = nowSec();
+    if (record.expiresAt && Number(record.expiresAt) <= now) {
+      throw apiError(401, 'MCP Key 已过期', 'MCP_KEY_EXPIRED');
+    }
+    const user = this.getUser(record.userId);
+    if (!user || user.status !== 'active') throw apiError(403, '用户不可用', 'USER_DISABLED');
+    const ent = this.entitlementFor(user, now);
+    if (ent.kind === 'expired' || !this.hasCapabilityInEntitlement(ent, 'mcp.invoke', now)) {
+      throw apiError(403, '当前订阅未开通 MCP 接口或已过期', 'SUBSCRIPTION_REQUIRED');
+    }
+    return { record, user, entitlement: ent };
+  }
+
+  touchMcpKey(record) {
+    const now = Date.now();
+    const last = record.lastUsedAt ? Date.parse(record.lastUsedAt) : 0;
+    if (!last || now - last > 60_000) {
+      record.lastUsedAt = nowIso();
+      this.store.save();
+    }
+  }
+
   // ---------- plans / orders / subscriptions ----------
   applyPlanGrant(userId, planId, days, source, meta = {}) {
     const user = this.getUser(userId);
@@ -527,12 +775,15 @@ export class AccountsService {
     return user;
   }
 
-  createOrder(user, planId, durationId) {
+  async createOrder(user, planId, durationId, options = {}) {
     const plan = this.state.plans[planId];
     if (!plan || plan.enabled === false) throw apiError(400, '套餐不存在或已停用');
     const duration = (plan.durations || []).find((item) => item.id === durationId);
     if (!duration) throw apiError(400, '订阅时长不存在');
     const amountCents = Math.max(0, Math.round(Number(duration.priceCents) || 0));
+    const wechatCfg = this.state.settings.wechatPay || {};
+    const requested = String(options.paymentMethod || 'auto');
+    const useWechat = isWechatPayConfigured(wechatCfg) && requested !== 'manual' && amountCents > 0;
     const order = {
       id: randomId('ord'),
       userId: user.id,
@@ -549,12 +800,40 @@ export class AccountsService {
       paidAt: null,
       paidBy: null,
       cancelledAt: null,
+      paymentMethod: useWechat ? 'wechat' : 'manual',
+      wechatCodeUrl: '',
+      wechatPrepayAt: null,
+      transactionId: null,
+      paymentError: null,
       note: '',
     };
     this.state.orders[order.id] = order;
     this.store.save();
-    this.store.audit('order.create', { orderId: order.id, userId: user.id, planId, durationId, amountCents });
-    return order;
+    this.store.audit('order.create', { orderId: order.id, userId: user.id, planId, durationId, amountCents, paymentMethod: order.paymentMethod });
+    if (useWechat) {
+      try {
+        const prepay = await createWechatNativeOrder(wechatCfg, {
+          outTradeNo: order.id,
+          description: `${plan.name} ${duration.label}`,
+          amountCents,
+        });
+        order.wechatCodeUrl = prepay.codeUrl;
+        order.wechatPrepayAt = nowIso();
+        order.paymentMethod = 'wechat';
+        order.paymentError = null;
+        this.store.save();
+        this.store.audit('order.wechat.prepay', { orderId: order.id, userId: user.id, amountCents });
+      } catch (error) {
+        order.status = 'failed';
+        order.paymentError = error.message;
+        this.store.save();
+        this.store.audit('order.wechat.failed', { orderId: order.id, userId: user.id, error: error.message });
+        throw apiError(502, error.message || '微信支付下单失败', 'WECHAT_CREATE_FAILED', { orderId: order.id });
+      }
+    } else if (amountCents === 0) {
+      this._applyOrderPaid(order, { actorId: null, actorType: 'system', paymentMethod: 'free', note: '免费套餐自动开通' });
+    }
+    return this.state.orders[order.id];
   }
 
   listOrdersForUser(user) {
@@ -571,32 +850,52 @@ export class AccountsService {
       .map((order) => this.publicOrder(order));
   }
 
-  payOrder(orderId, admin, note = '') {
-    const order = this.state.orders[orderId];
+  _applyOrderPaid(order, { actorId = null, actorType = 'admin', note = '', paymentMethod = null, transactionId = null, paidAt = null } = {}) {
     if (!order) throw apiError(404, '订单不存在');
-    if (order.status === 'paid') return { order: this.publicOrder(order), alreadyPaid: true };
-    if (order.status !== 'pending') throw apiError(400, `订单状态为 ${order.status}，无法标记已支付`);
-    this.applyPlanGrant(order.userId, order.planId, order.days, 'order', { orderId: order.id });
+    if (order.status === 'paid') return { order, alreadyPaid: true };
+    if (order.status === 'cancelled' || order.status === 'refunded') {
+      throw apiError(400, `订单状态为 ${order.status}，无法标记已支付`);
+    }
+    const method = paymentMethod || order.paymentMethod || 'manual';
+    this.applyPlanGrant(order.userId, order.planId, order.days, method === 'wechat' ? 'wechat' : 'order', { orderId: order.id });
     order.status = 'paid';
-    order.paidAt = nowIso();
-    order.paidBy = admin.id;
+    order.paidAt = paidAt || nowIso();
+    order.paidBy = actorId || null;
+    order.paidByType = actorType;
+    order.paymentMethod = method;
+    if (transactionId) order.transactionId = transactionId;
     if (note) order.note = String(note).slice(0, 500);
     this.store.save();
     this.store.audit('order.paid', {
-      actorId: admin.id,
+      actorId,
+      actorType,
       orderId: order.id,
       userId: order.userId,
       planId: order.planId,
       days: order.days,
       amountCents: order.amountCents,
+      paymentMethod: method,
+      transactionId,
     });
-    return { order: this.publicOrder(order), alreadyPaid: false };
+    return { order, alreadyPaid: false };
+  }
+
+  payOrder(orderId, admin, note = '') {
+    const order = this.state.orders[orderId];
+    if (!order) throw apiError(404, '订单不存在');
+    const result = this._applyOrderPaid(order, {
+      actorId: admin.id,
+      actorType: 'admin',
+      note,
+      paymentMethod: order.paymentMethod && order.paymentMethod !== 'wechat' ? order.paymentMethod : 'manual',
+    });
+    return { order: this.publicOrder(result.order), alreadyPaid: result.alreadyPaid };
   }
 
   cancelOrder(orderId, admin, note = '') {
     const order = this.state.orders[orderId];
     if (!order) throw apiError(404, '订单不存在');
-    if (order.status !== 'pending') throw apiError(400, `订单状态为 ${order.status}，无法取消`);
+    if (!['pending', 'failed'].includes(order.status)) throw apiError(400, `订单状态为 ${order.status}，无法取消`);
     order.status = 'cancelled';
     order.cancelledAt = nowIso();
     order.cancelledBy = admin.id;
@@ -604,6 +903,77 @@ export class AccountsService {
     this.store.save();
     this.store.audit('order.cancelled', { actorId: admin.id, orderId: order.id, userId: order.userId });
     return this.publicOrder(order);
+  }
+
+  handleWechatNotify(headers, rawBody) {
+    const cfg = this.state.settings.wechatPay || {};
+    verifyWechatNotify(cfg, headers, rawBody);
+    let payload;
+    try {
+      payload = JSON.parse(rawBody);
+    } catch {
+      throw apiError(400, '回调 JSON 非法');
+    }
+    if (payload.event_type && payload.event_type !== 'TRANSACTION.SUCCESS') {
+      return { ignored: true, eventType: payload.event_type };
+    }
+    const resource = decryptWechatResource(payload.resource, cfg.apiV3Key);
+    if (resource.trade_state && resource.trade_state !== 'SUCCESS') {
+      return { ignored: true, tradeState: resource.trade_state };
+    }
+    const order = this.state.orders[resource.out_trade_no];
+    if (!order) throw apiError(404, '订单不存在');
+    if (Number(resource.amount?.total) !== Number(order.amountCents)) {
+      throw apiError(400, '微信支付金额与订单金额不一致');
+    }
+    if (resource.mchid && String(resource.mchid) !== String(cfg.mchId)) {
+      throw apiError(400, '微信支付商户号不一致');
+    }
+    if (resource.appid && String(resource.appid) !== String(cfg.appId)) {
+      throw apiError(400, '微信支付 AppID 不一致');
+    }
+    let paidAt = null;
+    if (resource.success_time) {
+      const date = new Date(resource.success_time);
+      if (!Number.isNaN(date.getTime())) paidAt = date.toISOString();
+    }
+    const result = this._applyOrderPaid(order, {
+      actorId: null,
+      actorType: 'wechat',
+      paymentMethod: 'wechat',
+      transactionId: resource.transaction_id || null,
+      paidAt,
+      note: `微信支付 ${resource.transaction_id || ''}`.trim(),
+    });
+    return { ...result, order: this.publicOrder(result.order), tradeState: 'SUCCESS' };
+  }
+
+  async syncWechatOrder(orderId, user, isAdmin = false) {
+    const order = this.state.orders[orderId];
+    if (!order || (!isAdmin && order.userId !== user?.id)) throw apiError(404, '订单不存在');
+    if (order.status === 'paid') return { order: this.publicOrder(order), paid: true, alreadyPaid: true, tradeState: 'SUCCESS' };
+    const cfg = this.state.settings.wechatPay || {};
+    if (!isWechatPayConfigured(cfg)) throw apiError(503, '微信支付未配置', 'WECHAT_NOT_CONFIGURED');
+    if (order.paymentMethod !== 'wechat' && !order.wechatCodeUrl) throw apiError(400, '该订单不是微信支付订单');
+    const result = await queryWechatOrder(cfg, order.id);
+    if (result.trade_state === 'SUCCESS') {
+      if (Number(result.amount?.total) !== Number(order.amountCents)) throw apiError(400, '微信支付金额与订单金额不一致');
+      let paidAt = null;
+      if (result.success_time) {
+        const date = new Date(result.success_time);
+        if (!Number.isNaN(date.getTime())) paidAt = date.toISOString();
+      }
+      const paid = this._applyOrderPaid(order, {
+        actorId: null,
+        actorType: 'wechat',
+        paymentMethod: 'wechat',
+        transactionId: result.transaction_id || null,
+        paidAt,
+        note: `微信支付 ${result.transaction_id || ''}`.trim(),
+      });
+      return { order: this.publicOrder(paid.order), paid: true, alreadyPaid: paid.alreadyPaid, tradeState: 'SUCCESS' };
+    }
+    return { order: this.publicOrder(order), paid: false, tradeState: result.trade_state || 'NOTPAY' };
   }
 
   adminGrant(userId, admin, { planId, days, note = '' }) {
@@ -744,12 +1114,33 @@ export class AccountsService {
   }
 
   getSettings() {
+    const email = { ...(this.state.settings.email || {}) };
+    const hasEmailPassword = Boolean(email.password);
+    email.password = '';
+    const wechatPay = { ...(this.state.settings.wechatPay || {}) };
+    const hasApiV3Key = Boolean(wechatPay.apiV3Key);
+    const hasMerchantPrivateKey = Boolean(wechatPay.merchantPrivateKey);
+    const hasPlatformPublicKey = Boolean(wechatPay.platformPublicKey);
+    wechatPay.apiV3Key = '';
+    wechatPay.merchantPrivateKey = '';
+    wechatPay.platformPublicKey = '';
     return {
       trialDays: Number(this.state.settings.trialDays),
       trialPlanId: this.state.settings.trialPlanId,
       tokenTtlSec: Number(this.state.settings.tokenTtlSec),
       sessionTtlSec: Number(this.state.settings.sessionTtlSec),
       enrollmentTtlSec: Number(this.state.settings.enrollmentTtlSec),
+      registration: { ...(this.state.settings.registration || {}) },
+      email: { ...email, hasPassword: hasEmailPassword },
+      wechatPay: {
+        ...wechatPay,
+        hasApiV3Key,
+        hasMerchantPrivateKey,
+        hasPlatformPublicKey,
+      },
+      mcpGateway: this.getMcpGatewaySettings(),
+      emailConfigured: isEmailConfigured(this.state.settings.email),
+      wechatPayConfigured: isWechatPayConfigured(this.state.settings.wechatPay),
     };
   }
 
@@ -769,6 +1160,123 @@ export class AccountsService {
       const value = Number(patch[key]);
       if (!Number.isFinite(value) || value < 30 || value > 365 * 24 * 3600) throw apiError(400, `${key} 非法`);
       settings[key] = Math.floor(value);
+    }
+    if (patch.mcpGateway !== undefined) {
+      if (!patch.mcpGateway || typeof patch.mcpGateway !== 'object') throw apiError(400, 'mcpGateway 非法');
+      const cur = this.getMcpGatewaySettings();
+      const p = patch.mcpGateway;
+      if (p.enabled !== undefined) cur.enabled = Boolean(p.enabled);
+      if (p.upstreamScheme !== undefined) {
+        if (!['http', 'https'].includes(p.upstreamScheme)) throw apiError(400, 'upstreamScheme 仅支持 http/https');
+        cur.upstreamScheme = p.upstreamScheme;
+      }
+      if (p.upstreamDomain !== undefined) {
+        const domain = String(p.upstreamDomain || '').trim();
+        if (domain && !/^[A-Za-z0-9._:-]+$/.test(domain)) throw apiError(400, 'upstreamDomain 非法');
+        cur.upstreamDomain = domain;
+      }
+      if (p.upstreamIp !== undefined) {
+        const ip = String(p.upstreamIp || '').trim();
+        if (ip && !/^[A-Za-z0-9.:_-]+$/.test(ip)) throw apiError(400, 'upstreamIp 非法');
+        cur.upstreamIp = ip;
+      }
+      if (p.upstreamPort !== undefined) {
+        const port = Number(p.upstreamPort);
+        if (!Number.isInteger(port) || port < 1 || port > 65535) throw apiError(400, 'upstreamPort 非法');
+        cur.upstreamPort = port;
+      }
+      if (p.upstreamPath !== undefined) {
+        let upstreamPath = String(p.upstreamPath || '').trim() || '/mcp';
+        if (!upstreamPath.startsWith('/')) upstreamPath = `/${upstreamPath}`;
+        if (/\s/.test(upstreamPath)) throw apiError(400, 'upstreamPath 非法');
+        cur.upstreamPath = upstreamPath;
+      }
+      if (p.publicUrl !== undefined) {
+        const publicUrl = String(p.publicUrl || '').trim();
+        if (publicUrl && !/^https?:\/\//i.test(publicUrl)) throw apiError(400, 'publicUrl 必须是 http/https 地址');
+        cur.publicUrl = publicUrl;
+      }
+      if (p.keyTtlSec !== undefined) {
+        const ttl = Number(p.keyTtlSec);
+        if (!Number.isFinite(ttl) || ttl < 0 || ttl > 365 * 24 * 3600) throw apiError(400, 'keyTtlSec 非法');
+        cur.keyTtlSec = Math.round(ttl);
+      }
+      if (cur.enabled && !cur.upstreamDomain && !cur.upstreamIp) {
+        throw apiError(400, '启用 MCP 网关时必须配置真实域名或 IP');
+      }
+      settings.mcpGateway = cur;
+    }
+    if (patch.registration !== undefined) {
+      if (!patch.registration || typeof patch.registration !== 'object') throw apiError(400, 'registration 非法');
+      const p = patch.registration;
+      const reg = { ...(settings.registration || {}) };
+      if (p.enabled !== undefined) reg.enabled = Boolean(p.enabled);
+      if (p.codeTtlSec !== undefined) {
+        const value = Number(p.codeTtlSec);
+        if (!Number.isFinite(value) || value < 60 || value > 3600) throw apiError(400, 'codeTtlSec 必须在 60-3600 之间');
+        reg.codeTtlSec = Math.round(value);
+      }
+      if (p.resendCooldownSec !== undefined) {
+        const value = Number(p.resendCooldownSec);
+        if (!Number.isFinite(value) || value < 10 || value > 3600) throw apiError(400, 'resendCooldownSec 必须在 10-3600 之间');
+        reg.resendCooldownSec = Math.round(value);
+      }
+      if (p.maxCodesPerHour !== undefined) {
+        const value = Number(p.maxCodesPerHour);
+        if (!Number.isFinite(value) || value < 1 || value > 100) throw apiError(400, 'maxCodesPerHour 必须在 1-100 之间');
+        reg.maxCodesPerHour = Math.round(value);
+      }
+      settings.registration = reg;
+    }
+    if (patch.email !== undefined) {
+      if (!patch.email || typeof patch.email !== 'object') throw apiError(400, 'email 非法');
+      const p = patch.email;
+      const cur = { ...(settings.email || {}) };
+      if (p.host !== undefined) cur.host = String(p.host || '').trim().slice(0, 200);
+      if (p.port !== undefined) {
+        const port = Number(p.port);
+        if (!Number.isInteger(port) || port < 1 || port > 65535) throw apiError(400, '邮件端口非法');
+        cur.port = port;
+      }
+      if (p.secure !== undefined) cur.secure = Boolean(p.secure);
+      if (p.requireTls !== undefined) cur.requireTls = Boolean(p.requireTls);
+      if (p.rejectUnauthorized !== undefined) cur.rejectUnauthorized = Boolean(p.rejectUnauthorized);
+      if (p.user !== undefined) cur.user = String(p.user || '').trim().slice(0, 200);
+      if (p.password !== undefined && String(p.password) !== '') cur.password = String(p.password).slice(0, 500);
+      if (p.from !== undefined) cur.from = String(p.from || '').trim().slice(0, 200);
+      if (p.fromName !== undefined) cur.fromName = String(p.fromName || '').trim().slice(0, 100);
+      if (cur.from && !/^[^\s@<]+@[^\s@<]+\.[^\s@<]+$/.test(cur.from)) throw apiError(400, '发件人邮箱格式不正确');
+      settings.email = cur;
+    }
+    if (patch.wechatPay !== undefined) {
+      if (!patch.wechatPay || typeof patch.wechatPay !== 'object') throw apiError(400, 'wechatPay 非法');
+      const p = patch.wechatPay;
+      const cur = { ...(settings.wechatPay || {}) };
+      for (const key of ['appId', 'mchId', 'merchantSerialNo', 'platformSerialNo']) {
+        if (p[key] !== undefined) cur[key] = String(p[key] || '').trim().slice(0, 200);
+      }
+      if (p.notifyUrl !== undefined) {
+        const url = String(p.notifyUrl || '').trim();
+        if (url && !/^https?:\/\//i.test(url)) throw apiError(400, 'notifyUrl 必须是 http/https 地址');
+        cur.notifyUrl = url;
+      }
+      if (p.apiBase !== undefined) {
+        const url = String(p.apiBase || '').trim() || 'https://api.mch.weixin.qq.com';
+        if (!/^https?:\/\//i.test(url)) throw apiError(400, 'apiBase 必须是 http/https 地址');
+        cur.apiBase = url.replace(/\/+$/, '');
+      }
+      if (p.apiV3Key !== undefined && String(p.apiV3Key) !== '') {
+        const key = String(p.apiV3Key);
+        if (Buffer.byteLength(key, 'utf8') !== 32) throw apiError(400, 'apiV3Key 必须正好 32 个字符');
+        cur.apiV3Key = key;
+      }
+      if (p.merchantPrivateKey !== undefined && String(p.merchantPrivateKey).trim() !== '') {
+        cur.merchantPrivateKey = String(p.merchantPrivateKey);
+      }
+      if (p.platformPublicKey !== undefined && String(p.platformPublicKey).trim() !== '') {
+        cur.platformPublicKey = String(p.platformPublicKey);
+      }
+      settings.wechatPay = cur;
     }
     this.store.save();
     this.store.audit('admin.settings.update', { actorId: admin.id, keys: Object.keys(patch) });

@@ -1258,7 +1258,7 @@ export async function startHub(config) {
   });
 
   // MCP endpoint
-  app.use(createMcpRouter({ config, gateway, jobs, files, store, logger, tunnels, socks5 }));
+  app.use(createMcpRouter({ config, gateway, jobs, files, store, logger, tunnels, socks5, capabilityAuth }));
 
   // 静态管理界面（Vue + Ant Design Vue 构建产物，见 web/）
   // 下载目录单独挂载，保留 /downloads/<安装包> 的旧地址。

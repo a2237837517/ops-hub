@@ -249,3 +249,111 @@ test('accounts contract: signed enrollment binds ownerId, legacy install stays s
   assert.equal(expiredRes.status, 401);
   await sleep(20);
 });
+
+async function mcpRequest(base, token, method, params = {}) {
+  const res = await fetch(`${base}/mcp`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+      Accept: 'application/json, text/event-stream',
+    },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+  });
+  const text = await res.text();
+  let payload = null;
+  for (const line of text.split('\n')) {
+    if (!line.startsWith('data: ')) continue;
+    try {
+      payload = JSON.parse(line.slice(6));
+    } catch {
+      // ignore
+    }
+  }
+  if (!payload) {
+    try {
+      payload = JSON.parse(text);
+    } catch {
+      payload = null;
+    }
+  }
+  return { status: res.status, payload, text };
+}
+
+test('core MCP scopes tools, clients and admin-only tools by capability token', async (t) => {
+  const { hub, keys, base } = await startContractHub(t);
+  const port = hub.address.port;
+
+  const enrollA = makeEnrollmentToken(keys, { ownerId: 'mcp-user-a', maxClients: 2, jti: 'mcp-enr-a' });
+  const a = await connectAgent(port, { clientId: 'mcp-client-a', enrollmentToken: enrollA });
+  assert.equal(a.result.type, 'hello_ack');
+  t.after(() => a.ws.close());
+  const enrollB = makeEnrollmentToken(keys, { ownerId: 'mcp-user-b', maxClients: 2, jti: 'mcp-enr-b' });
+  const b = await connectAgent(port, { clientId: 'mcp-client-b', enrollmentToken: enrollB });
+  assert.equal(b.result.type, 'hello_ack');
+  t.after(() => b.ws.close());
+  const legacy = await connectAgent(port, { clientId: 'mcp-client-system', enrollmentToken: 'legacy-enroll' });
+  assert.equal(legacy.result.type, 'hello_ack');
+  t.after(() => legacy.ws.close());
+
+  const userToken = makeCapabilityToken(keys, {
+    userId: 'mcp-user-a',
+    capabilities: {
+      'mcp.invoke': null,
+      'client.list': null,
+      'client.info': null,
+      'terminal.exec': null,
+      'job.manage': null,
+    },
+    limits: { maxClients: 2, maxConcurrentJobs: 2 },
+  });
+
+  const listRes = await mcpRequest(base, userToken, 'tools/list');
+  assert.equal(listRes.status, 200);
+  const toolNames = (listRes.payload?.result?.tools || []).map((tool) => tool.name);
+  assert.ok(toolNames.includes('ops_list_clients'));
+  assert.ok(toolNames.includes('ops_exec'));
+  assert.ok(toolNames.includes('ops_list_jobs'));
+  assert.ok(!toolNames.includes('ops_upload'), 'missing file.transfer capability must hide upload');
+  assert.ok(!toolNames.includes('ops_shell_session'), 'missing terminal.session capability must hide shell session');
+  for (const adminTool of ['ops_access_info', 'ops_agent_package', 'ops_socks_enable', 'ops_tunnel_command']) {
+    assert.ok(!toolNames.includes(adminTool), `admin tool ${adminTool} must not be listed for normal user`);
+  }
+
+  const clientsRes = await mcpRequest(base, userToken, 'tools/call', { name: 'ops_list_clients', arguments: {} });
+  assert.equal(clientsRes.status, 200);
+  const clientsText = clientsRes.payload?.result?.content?.map((item) => item.text).join('\n') || '';
+  const clientsJson = JSON.parse(clientsText);
+  assert.equal(clientsJson.count, 1);
+  assert.equal(clientsJson.clients[0].id, 'mcp-client-a');
+
+  const crossRes = await mcpRequest(base, userToken, 'tools/call', {
+    name: 'ops_client_info',
+    arguments: { clientId: 'mcp-client-b' },
+  });
+  const crossText = crossRes.payload?.result?.content?.map((item) => item.text).join('\n') || '';
+  assert.match(crossText, /ERROR|不存在/);
+
+  const adminToolRes = await mcpRequest(base, userToken, 'tools/call', { name: 'ops_access_info', arguments: {} });
+  const adminToolText = adminToolRes.payload?.result?.content?.map((item) => item.text).join('\n') || '';
+  assert.equal(adminToolRes.payload?.result?.isError, true);
+  assert.ok(!adminToolText.includes('adminToken'));
+
+  // Admin mcpToken still sees all 35 tools and all clients
+  const adminList = await mcpRequest(base, 'mcp', 'tools/list');
+  assert.equal(adminList.status, 200);
+  const adminTools = (adminList.payload?.result?.tools || []).map((tool) => tool.name);
+  assert.equal(adminTools.length, 35);
+  assert.ok(adminTools.includes('ops_access_info'));
+  const adminClients = await mcpRequest(base, 'mcp', 'tools/call', { name: 'ops_list_clients', arguments: {} });
+  const adminClientsJson = JSON.parse(adminClients.payload?.result?.content?.map((item) => item.text).join('\n'));
+  assert.equal(adminClientsJson.count, 3);
+
+  // Capability token without mcp.invoke is rejected at MCP auth
+  const noMcp = makeCapabilityToken(keys, {
+    userId: 'mcp-user-a',
+    capabilities: { 'client.list': null },
+  });
+  const rejected = await mcpRequest(base, noMcp, 'tools/list');
+  assert.equal(rejected.status, 403);
+});

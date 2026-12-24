@@ -55,12 +55,34 @@ export class AccountsStore {
     }
     if (!state.orders || typeof state.orders !== 'object') state.orders = {};
     if (!state.redemptionCodes || typeof state.redemptionCodes !== 'object') state.redemptionCodes = {};
+    if (!state.mcpKeys || typeof state.mcpKeys !== 'object') state.mcpKeys = {};
     if (!state.settings || typeof state.settings !== 'object') state.settings = {};
     if (!Number.isFinite(Number(state.settings.trialDays))) state.settings.trialDays = this.config.trial.days;
     if (!state.settings.trialPlanId) state.settings.trialPlanId = this.config.trial.planId;
     if (!Number.isFinite(Number(state.settings.tokenTtlSec))) state.settings.tokenTtlSec = this.config.auth.tokenTtlSec;
     if (!Number.isFinite(Number(state.settings.sessionTtlSec))) state.settings.sessionTtlSec = this.config.auth.sessionTtlSec;
     if (!Number.isFinite(Number(state.settings.enrollmentTtlSec))) state.settings.enrollmentTtlSec = this.config.auth.enrollmentTtlSec;
+    if (!state.settings.mcpGateway || typeof state.settings.mcpGateway !== 'object') state.settings.mcpGateway = {};
+    const mg = state.settings.mcpGateway;
+    const mgDefaults = this.config.mcpGateway || {};
+    if (mg.enabled === undefined) mg.enabled = mgDefaults.enabled !== false;
+    if (!mg.upstreamScheme) mg.upstreamScheme = mgDefaults.upstreamScheme || 'https';
+    if (mg.upstreamDomain === undefined) mg.upstreamDomain = mgDefaults.upstreamDomain || '';
+    if (mg.upstreamIp === undefined) mg.upstreamIp = mgDefaults.upstreamIp || '';
+    if (!Number.isFinite(Number(mg.upstreamPort))) mg.upstreamPort = Number(mgDefaults.upstreamPort) || 443;
+    if (!mg.upstreamPath) mg.upstreamPath = mgDefaults.upstreamPath || '/mcp';
+    if (mg.publicUrl === undefined) mg.publicUrl = mgDefaults.publicUrl || '';
+    if (!Number.isFinite(Number(mg.keyTtlSec))) mg.keyTtlSec = Number(mgDefaults.keyTtlSec) || 0;
+    const fillDefaults = (target, defaults) => {
+      if (!target || typeof target !== 'object') target = {};
+      for (const [key, value] of Object.entries(defaults || {})) {
+        if (target[key] === undefined) target[key] = value;
+      }
+      return target;
+    };
+    state.settings.registration = fillDefaults(state.settings.registration, this.config.registration);
+    state.settings.email = fillDefaults(state.settings.email, this.config.email);
+    state.settings.wechatPay = fillDefaults(state.settings.wechatPay, this.config.wechatPay);
     if (!Array.isArray(state.audit)) state.audit = [];
     state.meta = { ...(state.meta || {}), updatedAt: new Date().toISOString() };
   }

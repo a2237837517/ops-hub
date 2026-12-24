@@ -1,10 +1,14 @@
 import http from 'node:http';
+import https from 'node:https';
+import net from 'node:net';
 import fs from 'node:fs';
 import path from 'node:path';
 import { CATALOG, DURATIONS } from './catalog.js';
 import { AccountsStore } from './store.js';
 import { AccountsService } from './service.js';
 import { loadOrCreateKeys } from './security.js';
+import { sendMail, isEmailConfigured } from './mailer.js';
+import { isWechatPayConfigured } from './wechat-pay.js';
 
 const COOKIE_NAME = 'ops_accounts_session';
 const MIME = {
@@ -55,6 +59,52 @@ function readJson(req, limit = 1024 * 1024) {
     req.on('error', reject);
   });
 }
+
+function readRawBody(req, limit = 1024 * 1024) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks = [];
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > limit) {
+        reject(Object.assign(new Error('请求体过大'), { status: 413 }));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks)));
+    req.on('error', reject);
+  });
+}
+
+function bearerToken(req) {
+  const header = String(req.headers.authorization || '');
+  if (header.toLowerCase().startsWith('bearer ')) return header.slice(7).trim();
+  if (req.headers['x-api-key']) return String(req.headers['x-api-key']).trim();
+  return '';
+}
+
+function makeIpLookup(ip) {
+  const family = net.isIP(ip) || 4;
+  return (hostname, options, callback) => {
+    let opts = options;
+    let cb = callback;
+    if (typeof opts === 'function') {
+      cb = opts;
+      opts = {};
+    }
+    if (opts && opts.all) cb(null, [{ address: ip, family }]);
+    else cb(null, ip, family);
+  };
+}
+
+const upstreamHttpAgent = new http.Agent({ keepAlive: true, maxSockets: 64 });
+const upstreamHttpsAgent = new https.Agent({ keepAlive: true, maxSockets: 64 });
+const HOP_HEADERS = new Set([
+  'connection', 'keep-alive', 'transfer-encoding', 'upgrade', 'proxy-authenticate',
+  'proxy-authorization', 'te', 'trailer', 'set-cookie', 'server', 'x-powered-by',
+]);
 
 function sendJson(res, status, data) {
   if (res.headersSent) return;
@@ -158,6 +208,8 @@ export function createAccountsServer({ config, logger = console }) {
         opsUiUrl: config.core.opsUiUrl,
         downloadsUrl: config.core.downloadsUrl,
       },
+      authConfig: service.getPublicAuthConfig(),
+      mcpGatewayUrl: service.getMcpGatewaySettings().publicUrl,
     };
   }
 
@@ -186,6 +238,7 @@ export function createAccountsServer({ config, logger = console }) {
     durations: DURATIONS,
     core: config.core,
     settings: { trialDays: Number(store.state.settings.trialDays), trialPlanId: store.state.settings.trialPlanId },
+    payment: { wechatPayConfigured: isWechatPayConfigured(store.state.settings.wechatPay) },
   }));
 
   route('GET', /^\/api\/plans$/, async () => ({
@@ -195,6 +248,12 @@ export function createAccountsServer({ config, logger = console }) {
     durations: DURATIONS,
     core: config.core,
     settings: { trialDays: Number(store.state.settings.trialDays), trialPlanId: store.state.settings.trialPlanId },
+    payment: { wechatPayConfigured: isWechatPayConfigured(store.state.settings.wechatPay) },
+  }));
+
+  route('GET', /^\/api\/auth\/config$/, async () => ({
+    success: true,
+    ...service.getPublicAuthConfig(),
   }));
 
   route('POST', /^\/api\/auth\/login$/, async (req, res) => {
@@ -213,6 +272,36 @@ export function createAccountsServer({ config, logger = console }) {
     const maxAge = Math.max(0, session.expiresAt - Math.floor(Date.now() / 1000));
     res.setHeader('Set-Cookie', cookieString(req, config, session.token, maxAge));
     store.audit('auth.login', { userId: user.id, username: user.username, ip });
+    return {
+      success: true,
+      token: session.token,
+      expiresAt: session.expiresAtIso,
+      user: service.publicUser(user),
+      entitlement: service.entitlementPublic(user),
+    };
+  });
+
+  route('POST', /^\/api\/auth\/send-register-code$/, async (req, res) => {
+    const body = await readJson(req);
+    const ip = requestIp(req);
+    const result = await service.requestRegisterCode(body.email, ip);
+    return { success: true, ...result, message: '验证码已发送，请查收邮箱' };
+  });
+
+  route('POST', /^\/api\/auth\/register$/, async (req, res) => {
+    const body = await readJson(req);
+    const user = service.registerUser({
+      username: body.username,
+      email: body.email,
+      password: body.password,
+      code: body.code,
+      displayName: body.displayName,
+    });
+    const ip = requestIp(req);
+    const session = service.createSession(user, { ip, ua: req.headers['user-agent'] });
+    const maxAge = Math.max(0, session.expiresAt - Math.floor(Date.now() / 1000));
+    res.setHeader('Set-Cookie', cookieString(req, config, session.token, maxAge));
+    store.audit('auth.register.login', { userId: user.id, username: user.username, ip });
     return {
       success: true,
       token: session.token,
@@ -284,6 +373,60 @@ export function createAccountsServer({ config, logger = console }) {
     };
   });
 
+  const resolveGatewayUrl = (req) => {
+    const configured = service.getMcpGatewaySettings().publicUrl;
+    if (configured) return configured;
+    const proto = String(req.headers['x-forwarded-proto'] || 'http').split(',')[0].trim() || 'http';
+    const host = req.headers.host || 'localhost';
+    return `${proto}://${host}/accounts/mcp`;
+  };
+
+  route('GET', /^\/api\/mcp-keys$/, async (req, res) => {
+    const auth = requireAuth(req, res);
+    if (!auth) return { handled: true };
+    const ent = service.entitlementFor(auth.user);
+    return {
+      success: true,
+      gatewayUrl: resolveGatewayUrl(req),
+      mcpEnabled: Boolean(service.getMcpGatewaySettings().enabled),
+      capabilityGranted: service.hasCapabilityInEntitlement(ent, 'mcp.invoke'),
+      keys: service.listMcpKeys(auth.user),
+    };
+  });
+
+  route('POST', /^\/api\/mcp-keys$/, async (req, res) => {
+    const auth = requireAuth(req, res);
+    if (!auth) return { handled: true };
+    const body = await readJson(req);
+    const created = service.createMcpKey(auth.user, body.label || '');
+    const gatewayUrl = resolveGatewayUrl(req);
+    const mcpConfig = {
+      mcpServers: {
+        'ops-hub': {
+          type: 'http',
+          url: gatewayUrl,
+          headers: { Authorization: `Bearer ${created.key}` },
+        },
+      },
+    };
+    return {
+      success: true,
+      key: created.key,
+      record: created.record,
+      gatewayUrl,
+      mcpConfig,
+      urlWithKey: `${gatewayUrl}?key=${encodeURIComponent(created.key)}`,
+      message: 'MCP Key 只显示这一次，请立即保存；不需要时可在列表中撤销。',
+    };
+  });
+
+  route('POST', /^\/api\/mcp-keys\/([^/]+)\/revoke$/, async (req, res, match) => {
+    const auth = requireAuth(req, res);
+    if (!auth) return { handled: true };
+    const record = service.revokeMcpKey(auth.user, decodeURIComponent(match[1]));
+    return { success: true, record };
+  });
+
   route('GET', /^\/api\/orders$/, async (req, res) => {
     const auth = requireAuth(req, res);
     if (!auth) return { handled: true };
@@ -294,12 +437,42 @@ export function createAccountsServer({ config, logger = console }) {
     const auth = requireAuth(req, res);
     if (!auth) return { handled: true };
     const body = await readJson(req);
-    const order = service.createOrder(auth.user, body.planId, body.durationId);
-    return {
-      success: true,
-      order: service.publicOrder(order),
-      message: '订单已创建，待管理员确认收款后开通；也可以使用兑换码立即开通。',
-    };
+    const order = await service.createOrder(auth.user, body.planId, body.durationId, {
+      paymentMethod: body.paymentMethod,
+    });
+    let message = '订单已创建，待管理员确认收款后开通；也可以使用兑换码立即开通。';
+    if (order.status === 'paid') message = '免费套餐已自动开通。';
+    else if (order.paymentMethod === 'wechat' && order.wechatCodeUrl) message = '请使用微信扫描二维码完成支付，支付成功后自动开通。';
+    return { success: true, order: service.publicOrder(order), message };
+  });
+
+  route('GET', /^\/api\/orders\/([^/]+)$/, async (req, res, match) => {
+    const auth = requireAuth(req, res);
+    if (!auth) return { handled: true };
+    const order = store.state.orders[decodeURIComponent(match[1])];
+    if (!order || order.userId !== auth.user.id) return { status: 404, body: { success: false, message: '订单不存在' } };
+    return { success: true, order: service.publicOrder(order) };
+  });
+
+  route('POST', /^\/api\/orders\/([^/]+)\/sync$/, async (req, res, match) => {
+    const auth = requireAuth(req, res);
+    if (!auth) return { handled: true };
+    const order = store.state.orders[decodeURIComponent(match[1])];
+    if (!order || order.userId !== auth.user.id) return { status: 404, body: { success: false, message: '订单不存在' } };
+    const result = await service.syncWechatOrder(order.id, auth.user, false);
+    return { success: true, ...result };
+  });
+
+  route('POST', /^\/api\/payments\/wechat\/notify$/, async (req, res) => {
+    const raw = await readRawBody(req, 1024 * 1024);
+    try {
+      const result = await service.handleWechatNotify(req.headers, raw.toString('utf8'));
+      return { code: 'SUCCESS', message: '成功', ...(result.ignored ? { ignored: true } : {}) };
+    } catch (error) {
+      const status = Number(error.status) || 401;
+      store.audit('wechat.notify.failed', { reason: error.message });
+      return { status, body: { code: 'FAIL', message: error.message || '回调处理失败' } };
+    }
   });
 
   route('POST', /^\/api\/redeem$/, async (req, res) => {
@@ -390,6 +563,32 @@ export function createAccountsServer({ config, logger = console }) {
     return { success: true, order };
   });
 
+  route('POST', /^\/api\/admin\/orders\/([^/]+)\/sync$/, async (req, res, match) => {
+    const auth = requireAdmin(req, res);
+    if (!auth) return { handled: true };
+    const result = await service.syncWechatOrder(decodeURIComponent(match[1]), null, true);
+    return { success: true, ...result };
+  });
+
+  route('POST', /^\/api\/admin\/test-email$/, async (req, res) => {
+    const auth = requireAdmin(req, res);
+    if (!auth) return { handled: true };
+    const body = await readJson(req);
+    const to = String(body.to || '').trim().toLowerCase();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(to)) return { status: 400, body: { success: false, message: '收件邮箱格式不正确' } };
+    if (!isEmailConfigured(store.state.settings.email)) {
+      return { status: 503, body: { success: false, message: '邮件服务未配置（需要 SMTP host 和发件人 from）', code: 'EMAIL_NOT_CONFIGURED' } };
+    }
+    await sendMail(store.state.settings.email, {
+      to,
+      subject: 'Ops Hub 测试邮件',
+      text: '这是一封来自 Ops Hub 账号中心的测试邮件，说明 SMTP 配置可用。',
+      html: '<p>这是一封来自 Ops Hub 账号中心的测试邮件，说明 SMTP 配置可用。</p>',
+    });
+    store.audit('admin.test_email', { actorId: auth.user.id, to });
+    return { success: true, message: '测试邮件已发送' };
+  });
+
   route('GET', /^\/api\/admin\/plans$/, async (req, res) => {
     const auth = requireAdmin(req, res);
     if (!auth) return { handled: true };
@@ -442,6 +641,130 @@ export function createAccountsServer({ config, logger = console }) {
     if (!auth) return { handled: true };
     return { success: true, audit: store.listAudit(Number(url.searchParams.get('limit') || 200)) };
   });
+
+  function mcpKeyFromRequest(req, url) {
+    return bearerToken(req) || String(url.searchParams.get('key') || '').trim();
+  }
+
+  async function handleMcpGateway(req, res, url) {
+    const method = req.method.toUpperCase();
+    if (!['POST', 'GET', 'DELETE'].includes(method)) {
+      sendJson(res, 405, { success: false, message: 'method not allowed' });
+      return;
+    }
+    const token = mcpKeyFromRequest(req, url);
+    let auth;
+    try {
+      auth = service.authenticateMcpKey(token);
+    } catch (error) {
+      const status = Number(error.status) || 401;
+      if (status === 401) res.setHeader('WWW-Authenticate', 'Bearer');
+      sendJson(res, status, {
+        success: false,
+        message: error.message || 'MCP Key 无效',
+        code: error.code || 'UNAUTHORIZED',
+      });
+      return;
+    }
+    const mg = service.getMcpGatewaySettings();
+    if (!mg.enabled || (!mg.upstreamDomain && !mg.upstreamIp)) {
+      sendJson(res, 503, { success: false, message: 'MCP 网关未启用或未配置真实上游', code: 'MCP_GATEWAY_NOT_CONFIGURED' });
+      return;
+    }
+    let bodyBuffer = Buffer.alloc(0);
+    if (method === 'POST') {
+      try {
+        bodyBuffer = await readRawBody(req, 2 * 1024 * 1024);
+      } catch (error) {
+        sendJson(res, Number(error.status) || 400, { success: false, message: error.message || '请求体读取失败' });
+        return;
+      }
+    }
+    let issued;
+    try {
+      issued = service.issueCapabilityToken(auth.user, {
+        ttlSec: Number(config.auth.mcpCapabilityTtlSec) || 300,
+      });
+    } catch (error) {
+      sendJson(res, 403, { success: false, message: error.message || '无法签发上游凭证', code: error.code || 'FORBIDDEN' });
+      return;
+    }
+    service.touchMcpKey(auth.record);
+    const upstreamHost = mg.upstreamDomain || mg.upstreamIp;
+    const scheme = mg.upstreamScheme === 'http' ? 'http' : 'https';
+    const lib = scheme === 'http' ? http : https;
+    const headers = {
+      authorization: `Bearer ${issued.token}`,
+      accept: req.headers.accept || 'application/json, text/event-stream',
+      'accept-encoding': 'identity',
+      'user-agent': 'ops-accounts-gateway/0.1.0',
+    };
+    if (method === 'POST') {
+      headers['content-type'] = req.headers['content-type'] || 'application/json';
+      headers['content-length'] = String(bodyBuffer.length);
+    }
+    for (const name of ['mcp-session-id', 'mcp-protocol-version', 'last-event-id']) {
+      if (req.headers[name]) headers[name] = req.headers[name];
+    }
+    const options = {
+      method,
+      hostname: upstreamHost,
+      port: mg.upstreamPort,
+      path: mg.upstreamPath,
+      headers,
+      agent: scheme === 'http' ? upstreamHttpAgent : upstreamHttpsAgent,
+    };
+    if (mg.upstreamDomain && mg.upstreamIp && net.isIP(mg.upstreamIp)) {
+      options.lookup = makeIpLookup(mg.upstreamIp);
+    }
+    await new Promise((resolve, reject) => {
+      let settled = false;
+      const finish = (error) => {
+        if (settled) return;
+        settled = true;
+        if (error) reject(error);
+        else resolve();
+      };
+      const upstreamReq = lib.request(options, (upstreamRes) => {
+        const outHeaders = {};
+        for (const [key, value] of Object.entries(upstreamRes.headers || {})) {
+          if (HOP_HEADERS.has(String(key).toLowerCase())) continue;
+          outHeaders[key] = value;
+        }
+        if (!res.headersSent) res.writeHead(upstreamRes.statusCode || 502, outHeaders);
+        if (typeof res.flushHeaders === 'function') res.flushHeaders();
+        upstreamRes.on('data', (chunk) => {
+          if (!res.write(chunk)) upstreamRes.pause();
+        });
+        res.on('drain', () => upstreamRes.resume());
+        upstreamRes.on('end', () => {
+          if (!res.writableEnded) res.end();
+          finish();
+        });
+        upstreamRes.on('error', (error) => {
+          if (!res.headersSent) sendJson(res, 502, { success: false, message: '上游 MCP 响应错误' });
+          else if (!res.writableEnded) res.destroy();
+          finish(error);
+        });
+      });
+      upstreamReq.on('error', (error) => {
+        if (!res.headersSent) {
+          sendJson(res, 502, { success: false, message: 'MCP 上游不可用', code: 'MCP_UPSTREAM_UNAVAILABLE' });
+        } else if (!res.writableEnded) {
+          res.destroy();
+        }
+        logger?.warn?.(`MCP 上游请求失败: ${error.message}`);
+        finish(error);
+      });
+      res.on('close', () => {
+        if (!res.writableEnded) upstreamReq.destroy();
+      });
+      if (bodyBuffer.length) upstreamReq.write(bodyBuffer);
+      upstreamReq.end();
+    }).catch(() => {
+      // 错误已在回调中响应
+    });
+  }
 
   function serveStatic(req, res, pathname) {
     if (!['GET', 'HEAD'].includes(req.method)) {
@@ -504,6 +827,10 @@ export function createAccountsServer({ config, logger = console }) {
       return;
     }
     const pathname = url.pathname;
+    if (pathname === '/mcp' || pathname === '/mcp/') {
+      await handleMcpGateway(req, res, url);
+      return;
+    }
     if (pathname !== '/health' && !pathname.startsWith('/api/')) {
       serveStatic(req, res, pathname);
       return;

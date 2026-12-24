@@ -10,7 +10,8 @@ export const CATALOG = [
   { id: 'job.manage', name: '任务管理', description: '查看、读取输出、取消任务', group: '基础' },
   { id: 'terminal.session', name: '持久 Shell 会话', description: '同一会话保留 cd / 环境变量', group: '高级' },
   { id: 'file.transfer', name: '文件上传下载', description: '分块上传、下载文件', group: '高级' },
-  { id: 'orchestration.run', name: '编排与批量执行', description: '批量 / 多客户端编排能力（预留）', group: '高级' },
+  { id: 'mcp.invoke', name: 'MCP 接口调用', description: '通过 MCP 协议调用远程运维工具', group: '基础' },
+  { id: 'orchestration.run', name: '编排与批量执行', description: '批量 / 多客户端编排能力', group: '高级' },
   { id: 'proxy.manage', name: '代理与隧道', description: '代理管理、端口转发、隧道（预留，当前仅平台管理员）', group: '高级' },
 ];
 
@@ -31,9 +32,10 @@ const BASIC_CAPS = [
   'file.read',
   'file.write',
   'job.manage',
+  'mcp.invoke',
 ];
 
-const PRO_CAPS = [...BASIC_CAPS, 'terminal.session', 'file.transfer'];
+const PRO_CAPS = [...BASIC_CAPS, 'terminal.session', 'file.transfer', 'orchestration.run'];
 
 function durationsWithPrices(prices) {
   return DURATIONS.map((item) => ({

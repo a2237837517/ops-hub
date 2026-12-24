@@ -14,6 +14,7 @@ export const CORE_CAPABILITIES = [
   { id: 'file.write', name: '写入/删除文件', description: '写文件、删除文件' },
   { id: 'file.transfer', name: '上传下载文件', description: '分块上传、下载文件' },
   { id: 'job.manage', name: '任务管理', description: '查看、读取输出、取消任务' },
+  { id: 'mcp.invoke', name: 'MCP 接口调用', description: '通过 MCP 协议调用远程运维工具' },
   { id: 'orchestration.run', name: '编排与批量执行', description: '批量/多客户端编排能力（预留）' },
   { id: 'proxy.manage', name: '代理与隧道', description: '代理管理、端口转发、隧道（预留）' },
 ];

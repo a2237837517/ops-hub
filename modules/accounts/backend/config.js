@@ -17,6 +17,46 @@ const DEFAULTS = {
     sessionTtlSec: 7 * 24 * 60 * 60,
     tokenTtlSec: 60 * 60,
     enrollmentTtlSec: 24 * 60 * 60,
+    mcpCapabilityTtlSec: 300,
+  },
+  mcpGateway: {
+    enabled: true,
+    upstreamScheme: 'https',
+    upstreamDomain: '',
+    upstreamIp: '',
+    upstreamPort: 443,
+    upstreamPath: '/mcp',
+    publicUrl: '',
+    keyTtlSec: 0,
+  },
+  registration: {
+    enabled: false,
+    codeTtlSec: 600,
+    resendCooldownSec: 60,
+    maxCodesPerHour: 5,
+  },
+  email: {
+    enabled: false,
+    host: '',
+    port: 465,
+    secure: true,
+    requireTls: false,
+    user: '',
+    password: '',
+    from: '',
+    fromName: 'Ops Hub',
+  },
+  wechatPay: {
+    enabled: false,
+    appId: '',
+    mchId: '',
+    apiV3Key: '',
+    merchantSerialNo: '',
+    merchantPrivateKey: '',
+    platformSerialNo: '',
+    platformPublicKey: '',
+    notifyUrl: '',
+    apiBase: 'https://api.mch.weixin.qq.com',
   },
   trial: {
     days: 7,
@@ -67,7 +107,7 @@ export function loadConfig(explicitPath) {
   if (!Number.isInteger(config.port) || config.port <= 0 || config.port > 65535) {
     throw new Error(`accounts.port 非法: ${config.port}`);
   }
-  for (const key of ['sessionTtlSec', 'tokenTtlSec', 'enrollmentTtlSec']) {
+  for (const key of ['sessionTtlSec', 'tokenTtlSec', 'enrollmentTtlSec', 'mcpCapabilityTtlSec']) {
     config.auth[key] = Number(config.auth[key]);
     if (!Number.isFinite(config.auth[key]) || config.auth[key] < 30) {
       throw new Error(`auth.${key} 非法`);

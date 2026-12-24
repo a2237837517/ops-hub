@@ -159,22 +159,51 @@ function formatJobOutput(result, maxBytes = 64 * 1024, hints = null, truncMode =
   return `${header}\n\n${text}${footer}`;
 }
 
-export function createMcpRouter({ config, gateway, jobs, files, store, logger, tunnels, socks5 }) {
+export function createMcpRouter({ config, gateway, jobs, files, store, logger, tunnels, socks5, capabilityAuth = null }) {
   const router = express.Router();
 
   const auth = (req, res, next) => {
     const header = String(req.get('authorization') || '');
     const bearer = header.toLowerCase().startsWith('bearer ') ? header.slice(7).trim() : '';
     const token = bearer || String(req.query.key || '');
-    if (!token || token !== config.auth.mcpToken) {
+    let principal = null;
+    if (token && token === config.auth.mcpToken) {
+      principal = { type: 'admin', isAdmin: true, ownerId: null, capabilities: '*', limits: {}, exp: null };
+    } else if (token && capabilityAuth?.enabled) {
+      const claims = capabilityAuth.verifyCapabilityToken(token);
+      if (claims) {
+        const candidate = capabilityAuth.principalFromClaims(claims);
+        if (!capabilityAuth.hasCapability(candidate, 'mcp.invoke')) {
+          res.status(403).json({
+            success: false,
+            message: '当前账号未开通 MCP 接口调用能力 (mcp.invoke)',
+            code: 'CAPABILITY_REQUIRED',
+            capability: 'mcp.invoke',
+          });
+          return;
+        }
+        principal = candidate;
+      }
+    }
+    if (!principal) {
       res.status(401).json({ success: false, message: 'invalid MCP token' });
       return;
     }
+    req.mcpPrincipal = principal;
     next();
   };
 
   router.post('/mcp', auth, async (req, res) => {
-    const server = createMcpServer({ config, gateway, jobs, files, store, logger });
+    const server = createMcpServer({
+      config,
+      gateway,
+      jobs,
+      files,
+      store,
+      logger,
+      principal: req.mcpPrincipal,
+      capabilityAuth,
+    });
     try {
       const transport = new StreamableHTTPServerTransport({
         sessionIdGenerator: undefined,
@@ -216,7 +245,7 @@ export function createMcpRouter({ config, gateway, jobs, files, store, logger, t
   return router;
 }
 
-function createMcpServer({ config, gateway, jobs, files, store, logger }) {
+function createMcpServer({ config, gateway, jobs, files, store, logger, principal = null, capabilityAuth = null }) {
   const server = new McpServer(
     { name: SERVER_NAME, version: SERVER_VERSION },
     {
@@ -228,9 +257,30 @@ function createMcpServer({ config, gateway, jobs, files, store, logger }) {
     },
   );
 
+  const isAdmin = Boolean(principal?.isAdmin);
+  const hasCap = (capability) => {
+    if (isAdmin) return true;
+    if (!principal || !capability) return false;
+    if (capabilityAuth) return capabilityAuth.hasCapability(principal, capability);
+    return Object.prototype.hasOwnProperty.call(principal.capabilities || {}, capability);
+  };
+  const canSeeClient = (agent) => {
+    if (!agent) return false;
+    if (isAdmin) return true;
+    const owner = agent.ownerId ?? null;
+    return Boolean(owner) && owner === principal?.ownerId;
+  };
+  const jobOwnerId = (job) => job?.ownerId ?? store.getAgent(job?.clientId)?.ownerId ?? null;
+  const canSeeJob = (job) => {
+    if (!job) return false;
+    if (isAdmin) return true;
+    const owner = jobOwnerId(job);
+    return Boolean(owner) && owner === principal?.ownerId;
+  };
+
   const ensureClient = (clientId) => {
     const agent = store.getAgent(clientId) || store.findAgent(clientId);
-    if (!agent) throw new Error(`客户端不存在: ${clientId}`);
+    if (!agent || !canSeeClient(agent)) throw new Error(`客户端不存在: ${clientId}`);
     if (!gateway.isOnline(agent.id)) throw new Error(`客户端不在线: ${agent.id}`);
     return agent;
   };
@@ -238,8 +288,89 @@ function createMcpServer({ config, gateway, jobs, files, store, logger }) {
   const resolveClientId = (clientId) => ensureClient(clientId).id;
   const findClientId = (clientId) => {
     const agent = store.getAgent(clientId) || store.findAgent(clientId);
-    if (!agent) throw new Error(`客户端不存在: ${clientId}`);
+    if (!agent || !canSeeClient(agent)) throw new Error(`客户端不存在: ${clientId}`);
     return agent.id;
+  };
+
+  const TOOL_CAPABILITIES = {
+    ops_list_clients: 'client.list',
+    ops_client_info: 'client.info',
+    ops_client_stats: 'client.info',
+    ops_exec: 'terminal.exec',
+    ops_exec_batch: 'orchestration.run',
+    ops_exec_multi: 'orchestration.run',
+    ops_run_script: 'terminal.exec',
+    ops_exec_output: 'job.manage',
+    ops_exec_cancel: 'job.manage',
+    ops_list_jobs: 'job.manage',
+    ops_upload: 'file.transfer',
+    ops_download: 'file.transfer',
+    ops_write_file: 'file.write',
+    ops_read_file: 'file.read',
+    ops_tail_file: 'file.read',
+    ops_search_file: 'file.read',
+    ops_list_dir: 'file.read',
+    ops_stat_file: 'file.read',
+    ops_delete: 'file.write',
+    ops_fetch_url: 'file.transfer',
+    ops_wait: 'client.info',
+    ops_list_processes: 'client.info',
+    ops_list_ports: 'client.info',
+    ops_services: 'client.info',
+    ops_shell_session: 'terminal.session',
+    ops_exec_health: 'client.info',
+    ops_agent_upgrade: 'client.manage',
+  };
+  const ADMIN_ONLY_TOOLS = new Set([
+    'ops_access_info',
+    'ops_agent_package',
+    'ops_socks_enable',
+    'ops_socks_disable',
+    'ops_socks_status',
+    'ops_tunnel_command',
+    'ops_tunnel_list',
+    'ops_tunnel_close',
+  ]);
+
+  const originalRegisterTool = server.registerTool.bind(server);
+  server.registerTool = (name, configDef, handler) => {
+    const requiredCapability = TOOL_CAPABILITIES[name] || null;
+    const adminOnly = ADMIN_ONLY_TOOLS.has(name);
+    if (!isAdmin) {
+      if (adminOnly || !requiredCapability || !hasCap(requiredCapability)) return undefined;
+    }
+    const wrappedHandler = async (args, extra) => {
+      if (!isAdmin) {
+        if (adminOnly || !requiredCapability) {
+          return errorResult(new Error('当前账号无权调用该工具'));
+        }
+        if (!hasCap(requiredCapability)) {
+          return errorResult(new Error(`当前套餐未开通能力: ${requiredCapability}`));
+        }
+        if (name === 'ops_services' && args?.action && !hasCap('terminal.exec')) {
+          return errorResult(new Error('当前套餐未开通能力: terminal.exec'));
+        }
+        if (name === 'ops_wait' && args?.type === 'job' && !hasCap('job.manage')) {
+          return errorResult(new Error('当前套餐未开通能力: job.manage'));
+        }
+        if (typeof args?.clientId === 'string' && args.clientId) {
+          const agent = store.getAgent(args.clientId) || store.findAgent(args.clientId);
+          if (!agent || !canSeeClient(agent)) {
+            return errorResult(new Error(`客户端不存在: ${args.clientId}`));
+          }
+        }
+        let jobId = args?.jobId;
+        if (!jobId && name === 'ops_wait' && args?.type === 'job') jobId = args?.target;
+        if (typeof jobId === 'string' && jobId) {
+          const job = store.getJob(jobId);
+          if (!job || !canSeeJob(job)) {
+            return errorResult(new Error(`任务不存在: ${jobId}`));
+          }
+        }
+      }
+      return handler(args, extra);
+    };
+    return originalRegisterTool(name, configDef, wrappedHandler);
   };
 
   server.registerTool(
@@ -256,7 +387,7 @@ function createMcpServer({ config, gateway, jobs, files, store, logger }) {
     },
     async ({ tag, status, query, group }) => {
       try {
-        let list = store.listAgents({ tag, status, query });
+        let list = store.listAgents({ tag, status, query }).filter(canSeeClient);
         if (group) {
           list = list.filter((agent) => (agent.name || agent.hostname || agent.id) === group);
         }
@@ -743,7 +874,12 @@ function createMcpServer({ config, gateway, jobs, files, store, logger }) {
     async ({ clientId, status, limit }) => {
       try {
         const id = clientId ? findClientId(clientId) : undefined;
-        const list = jobs.listJobs({ clientId: id, status, limit: limit || 100 });
+        const list = jobs.listJobs({
+          clientId: id,
+          status,
+          limit: limit || 100,
+          filterFn: isAdmin ? null : canSeeJob,
+        });
         return textResult({ count: list.length, jobs: list });
       } catch (error) {
         return errorResult(error);

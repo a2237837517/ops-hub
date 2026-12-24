@@ -23,7 +23,18 @@ const state = {
   createdUser: null,
   generatedCode: null,
   authError: '',
+  authConfig: { registrationEnabled: false, emailConfigured: false, wechatPayConfigured: false },
+  authMode: 'login',
+  codeCooldownUntil: 0,
+  mcpKeys: [],
+  mcpGateway: { url: '', enabled: false, capabilityGranted: false },
+  mcpCreated: null,
+  adminSettings: null,
 };
+
+let codeTimer = null;
+let wechatPollTimer = null;
+let wechatModal = null;
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
@@ -116,6 +127,7 @@ function orderStatusBadge(status) {
     pending: ['yellow', '待支付'],
     paid: ['green', '已支付'],
     cancelled: ['red', '已取消'],
+    failed: ['red', '下单失败'],
     refunded: ['purple', '已退款'],
   };
   const [cls, label] = map[status] || ['', status];
@@ -131,6 +143,20 @@ function roleLabel(role) {
   return role === 'admin' ? '管理员' : '普通用户';
 }
 
+async function loadAuthConfig() {
+  try {
+    const cfg = await api('auth/config');
+    state.authConfig = {
+      registrationEnabled: Boolean(cfg.registrationEnabled),
+      emailConfigured: Boolean(cfg.emailConfigured),
+      wechatPayConfigured: Boolean(cfg.wechatPayConfigured),
+      trialDays: Number(cfg.trialDays) || 0,
+    };
+  } catch {
+    // keep defaults
+  }
+}
+
 async function loadBase() {
   const [catalog, plans] = await Promise.all([api('catalog'), api('plans')]);
   state.catalog = catalog.capabilities || [];
@@ -138,6 +164,22 @@ async function loadBase() {
   state.plans = plans.plans || [];
   state.settings = plans.settings || null;
   state.core = plans.core || catalog.core || null;
+  if (plans.payment) state.authConfig.wechatPayConfigured = Boolean(plans.payment.wechatPayConfigured);
+}
+
+async function refreshMcpKeys() {
+  if (!state.user) return;
+  try {
+    const data = await api('mcp-keys');
+    state.mcpKeys = data.keys || [];
+    state.mcpGateway = {
+      url: data.gatewayUrl || '',
+      enabled: Boolean(data.mcpEnabled),
+      capabilityGranted: Boolean(data.capabilityGranted),
+    };
+  } catch {
+    state.mcpKeys = [];
+  }
 }
 
 async function refreshMe() {
@@ -169,9 +211,11 @@ async function refreshAdminData(tab) {
 }
 
 async function boot() {
+  await loadAuthConfig();
   try {
     await refreshMe();
     await loadBase();
+    await refreshMcpKeys();
   } catch {
     state.user = null;
   } finally {
@@ -180,7 +224,61 @@ async function boot() {
   }
 }
 
+function updateCodeButton() {
+  const btn = document.querySelector('[data-action="send-code"]');
+  if (!btn) return;
+  const remain = Math.max(0, Math.ceil((state.codeCooldownUntil - Date.now()) / 1000));
+  btn.disabled = remain > 0;
+  btn.textContent = remain > 0 ? `${remain}s 后重发` : '发送验证码';
+}
+
 function renderLogin() {
+  const regEnabled = state.authConfig.registrationEnabled;
+  const mode = regEnabled ? state.authMode : 'login';
+  const registerForm = `
+    <form id="register-form">
+      <div class="grid-2">
+        <div class="field">
+          <label>用户名</label>
+          <input type="text" name="username" autocomplete="username" placeholder="3-32 位字母数字._-" required />
+        </div>
+        <div class="field">
+          <label>显示名（可选）</label>
+          <input type="text" name="displayName" placeholder="默认同用户名" />
+        </div>
+      </div>
+      <div class="field">
+        <label>邮箱</label>
+        <input type="email" name="email" id="register-email" autocomplete="email" required />
+      </div>
+      ${!state.authConfig.emailConfigured ? '<div class="msg error" style="margin-bottom:12px">管理员尚未配置邮件 SMTP，验证码暂时无法发送。</div>' : ''}
+      <div class="field">
+        <label>邮箱验证码</label>
+        <div class="form-row">
+          <input type="text" name="code" inputmode="numeric" maxlength="6" placeholder="6 位验证码" required style="flex:1;min-width:160px" />
+          <button type="button" class="btn" data-action="send-code">发送验证码</button>
+        </div>
+      </div>
+      <div class="field">
+        <label>密码（至少 8 位）</label>
+        <input type="password" name="password" autocomplete="new-password" required />
+      </div>
+      <button class="btn primary" type="submit" style="width:100%;justify-content:center">注册并登录</button>
+    </form>
+  `;
+  const loginForm = `
+    <form id="login-form">
+      <div class="field">
+        <label>用户名或邮箱</label>
+        <input type="text" name="username" autocomplete="username" required autofocus />
+      </div>
+      <div class="field">
+        <label>密码</label>
+        <input type="password" name="password" autocomplete="current-password" required />
+      </div>
+      <button class="btn primary" type="submit" style="width:100%;justify-content:center">登录</button>
+    </form>
+  `;
   return `
     <div class="login-wrap">
       <div class="login-card">
@@ -191,20 +289,16 @@ function renderLogin() {
             <p>用户管理、订阅与能力授权</p>
           </div>
         </div>
-        <form id="login-form">
-          <div class="field">
-            <label>用户名</label>
-            <input type="text" name="username" autocomplete="username" required autofocus />
+        ${regEnabled ? `
+          <div style="display:flex;gap:8px;margin-bottom:16px">
+            <button type="button" class="btn ${mode === 'login' ? 'primary' : ''}" data-auth-mode="login" style="flex:1;justify-content:center">登录</button>
+            <button type="button" class="btn ${mode === 'register' ? 'primary' : ''}" data-auth-mode="register" style="flex:1;justify-content:center">注册</button>
           </div>
-          <div class="field">
-            <label>密码</label>
-            <input type="password" name="password" autocomplete="current-password" required />
-          </div>
-          ${state.authError ? `<div class="msg error" style="margin-bottom:12px">${esc(state.authError)}</div>` : ''}
-          <button class="btn primary" type="submit" style="width:100%;justify-content:center">登录</button>
-        </form>
+        ` : ''}
+        ${mode === 'register' ? registerForm : loginForm}
+        ${state.authError ? `<div class="msg error" style="margin-top:12px">${esc(state.authError)}</div>` : ''}
         <p class="muted small" style="margin:14px 0 0;line-height:1.6">
-          账号由管理员创建。平台管理员也可以使用 Ops Hub 原管理 Token 直接访问运维面板。
+          账号由管理员创建${regEnabled ? '，也可以使用邮箱验证码自助注册' : ''}。平台管理员也可以使用 Ops Hub 原管理 Token 直接访问运维面板。
         </p>
       </div>
     </div>
@@ -318,8 +412,55 @@ function renderOverview() {
     </div>
 
     <div class="card">
+      <h3>MCP 接口</h3>
+      <p class="card-sub">真实 MCP 域名保存在服务端；客户端只连接账号中心的 MCP 网关。Key 跟随账号订阅权限，可随时撤销/重新生成。</p>
+      ${!state.mcpGateway.capabilityGranted ? '<div class="msg error" style="margin-bottom:10px">当前账号/订阅未开通 MCP 接口能力 (mcp.invoke)。</div>' : !state.mcpGateway.enabled ? '<div class="msg error" style="margin-bottom:10px">管理员尚未启用 MCP 网关或配置上游。</div>' : ''}
+      <div class="stat-line"><span class="k">MCP 网关地址</span><span class="mono">${esc(state.mcpGateway.url || '-')}</span></div>
+      <div class="actions-row" style="margin:10px 0 12px">
+        <button class="btn primary" data-action="create-mcp-key" ${(!state.mcpGateway.capabilityGranted || !state.mcpGateway.enabled) ? 'disabled' : ''}>生成 MCP Key</button>
+      </div>
+      ${state.mcpCreated ? `
+        <div class="copy-box">
+          <div class="row">
+            <b>MCP Key（只显示这一次）</b>
+            <div class="actions-row">
+              <button class="btn small" data-copy="#mcp-config-text">复制客户端配置</button>
+              <button class="btn small" data-copy="#mcp-key-text">复制 Key</button>
+            </div>
+          </div>
+          <pre id="mcp-config-text" class="token-box mono" style="margin:0 0 8px">${esc(JSON.stringify(state.mcpCreated.mcpConfig, null, 2))}</pre>
+          <div id="mcp-key-text" class="token-box mono">${esc(state.mcpCreated.key)}</div>
+          <div class="muted small" style="margin-top:6px">
+            如果客户端不支持自定义 Header，也可以使用带 key 的地址（安全性较低，注意不要泄露）：
+            <span class="mono">${esc(state.mcpCreated.urlWithKey)}</span>
+          </div>
+        </div>
+      ` : ''}
+      ${state.mcpKeys.length ? `
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Key 前缀</th><th>备注</th><th>创建时间</th><th>最后使用</th><th>到期时间</th><th>状态</th><th>操作</th></tr></thead>
+            <tbody>
+              ${state.mcpKeys.map((key) => `
+                <tr>
+                  <td class="mono">${esc(key.keyPrefix)}…</td>
+                  <td>${esc(key.label || '-')}</td>
+                  <td>${esc(fmtDate(key.createdAt))}</td>
+                  <td>${esc(key.lastUsedAt ? fmtDate(key.lastUsedAt) : '从未使用')}</td>
+                  <td>${esc(key.expiresAt ? fmtDate(key.expiresAt) : '跟随订阅')}</td>
+                  <td>${key.active ? '<span class="badge green">有效</span>' : '<span class="badge red">已失效</span>'}</td>
+                  <td>${key.revokedAt ? '-' : `<button class="btn small danger" data-revoke-mcp-key="${esc(key.id)}">撤销</button>`}</td>
+                </tr>
+              `).join('')}
+            </tbody>
+          </table>
+        </div>
+      ` : '<div class="muted small">暂无 MCP Key。</div>'}
+    </div>
+
+    <div class="card">
       <h3>套餐与订阅</h3>
-      <p class="card-sub">需要付费时先创建订单，管理员确认收款后开通；也可以使用管理员发放的兑换码立即开通。</p>
+      <p class="card-sub">${state.authConfig.wechatPayConfigured ? '已接入微信支付：选择套餐后扫码支付，成功后自动开通/顺延。' : '当前未配置微信支付：创建订单后由管理员确认收款开通；也可以使用兑换码立即开通。'}</p>
       <div class="form-row" style="margin-bottom:12px">
         <div class="field" style="flex:1;min-width:240px">
           <label>兑换码</label>
@@ -357,13 +498,13 @@ function renderOverview() {
 function renderOrders() {
   return `
     <div class="page-head">
-      <div><h2>我的订单</h2><p>待支付订单请联系平台管理员确认收款；确认后订阅自动生效。</p></div>
+      <div><h2>我的订单</h2><p>微信支付订单支付成功后自动开通；待支付订单也可以联系平台管理员确认收款。</p></div>
       <button class="btn" data-action="reload">刷新</button>
     </div>
     <div class="card table-wrap">
       ${state.orders.length ? `
         <table>
-          <thead><tr><th>订单号</th><th>套餐</th><th>时长</th><th>金额</th><th>状态</th><th>创建时间</th><th>支付时间</th></tr></thead>
+          <thead><tr><th>订单号</th><th>套餐</th><th>时长</th><th>金额</th><th>支付方式</th><th>状态</th><th>创建时间</th><th>操作</th></tr></thead>
           <tbody>
             ${state.orders.map((order) => `
               <tr>
@@ -371,9 +512,18 @@ function renderOrders() {
                 <td>${esc(order.planName || order.planId)}</td>
                 <td>${esc(order.durationLabel)}（${order.days} 天）</td>
                 <td>${esc(fmtMoney(order.amountCents))}</td>
-                <td>${orderStatusBadge(order.status)}</td>
+                <td>${order.paymentMethod === 'wechat' ? '微信支付' : '线下/管理员开通'}</td>
+                <td>
+                  ${orderStatusBadge(order.status)}
+                  ${order.transactionId ? `<div class="muted small mono">${esc(order.transactionId)}</div>` : ''}
+                  ${order.paymentError ? `<div class="muted small" style="color:var(--red)">${esc(order.paymentError)}</div>` : ''}
+                </td>
                 <td>${esc(fmtDate(order.createdAt))}</td>
-                <td>${esc(fmtDate(order.paidAt))}</td>
+                <td>
+                  ${order.status === 'pending' && order.wechatCodeUrl ? `<button class="btn small primary" data-show-wechat-order="${esc(order.id)}">打开支付码</button>` : ''}
+                  ${order.status === 'pending' && order.paymentMethod === 'wechat' && !order.wechatCodeUrl ? `<button class="btn small" data-sync-order="${esc(order.id)}">刷新状态</button>` : ''}
+                  ${order.status === 'failed' ? '<span class="muted small">下单失败</span>' : ''}
+                </td>
               </tr>
             `).join('')}
           </tbody>
@@ -394,6 +544,7 @@ function renderAdminUsers() {
       <form id="create-user-form" class="form-row">
         <div class="field"><label>用户名</label><input type="text" name="username" placeholder="3-32 位字母数字._-" required /></div>
         <div class="field"><label>显示名</label><input type="text" name="displayName" placeholder="可选" /></div>
+        <div class="field"><label>邮箱</label><input type="email" name="email" placeholder="可选" /></div>
         <div class="field"><label>角色</label><select name="role"><option value="user">普通用户</option><option value="admin">管理员</option></select></div>
         <div class="field"><label>初始密码（留空自动生成）</label><input type="text" name="password" placeholder="留空自动生成" /></div>
         <div class="field"><label>试用天数（留空按系统设置）</label><input type="number" name="trialDays" min="0" max="3650" placeholder="默认" /></div>
@@ -407,12 +558,12 @@ function renderAdminUsers() {
     </div>
     <div class="card table-wrap">
       <table>
-        <thead><tr><th>用户名</th><th>显示名</th><th>角色</th><th>状态</th><th>当前权益</th><th>到期时间</th><th>操作</th></tr></thead>
+        <thead><tr><th>用户名</th><th>邮箱</th><th>角色</th><th>状态</th><th>当前权益</th><th>到期时间</th><th>操作</th></tr></thead>
         <tbody>
           ${state.adminUsers.map((user) => `
             <tr>
-              <td><b>${esc(user.username)}</b><div class="muted small mono">${esc(user.id)}</div></td>
-              <td>${esc(user.displayName || '-')}</td>
+              <td><b>${esc(user.username)}</b><div class="muted small">${esc(user.displayName || '')}</div><div class="muted small mono">${esc(user.id)}</div></td>
+              <td>${esc(user.email || '-')}</td>
               <td>${esc(roleLabel(user.role))}</td>
               <td>${user.status === 'active' ? '<span class="badge green">正常</span>' : '<span class="badge red">已禁用</span>'}</td>
               <td>${statusBadge(user.entitlement)} ${esc(user.entitlement?.planName || '')}</td>
@@ -420,6 +571,7 @@ function renderAdminUsers() {
               <td>
                 <div class="actions-row">
                   <button class="btn small primary" data-grant-user="${esc(user.id)}">开通/延期</button>
+                  <button class="btn small" data-edit-user="${esc(user.id)}">编辑</button>
                   <button class="btn small" data-reset-user="${esc(user.id)}">重置密码</button>
                   <button class="btn small ${user.status === 'active' ? 'danger' : ''}" data-toggle-user="${esc(user.id)}" data-status="${user.status === 'active' ? 'disabled' : 'active'}">${user.status === 'active' ? '禁用' : '启用'}</button>
                 </div>
@@ -435,13 +587,13 @@ function renderAdminUsers() {
 function renderAdminOrders() {
   return `
     <div class="page-head">
-      <div><h2>订单管理</h2><p>确认线下收款后点击“标记已支付”，系统自动给用户开通/顺延订阅。</p></div>
+      <div><h2>订单管理</h2><p>微信支付订单会自动开通；未配置微信支付或线下收款时，可在这里确认收款后手动开通。</p></div>
       <button class="btn" data-action="reload">刷新</button>
     </div>
     <div class="card table-wrap">
       ${state.adminOrders.length ? `
         <table>
-          <thead><tr><th>订单号</th><th>用户</th><th>套餐</th><th>时长</th><th>金额</th><th>状态</th><th>创建时间</th><th>操作</th></tr></thead>
+          <thead><tr><th>订单号</th><th>用户</th><th>套餐</th><th>时长</th><th>金额</th><th>方式</th><th>状态</th><th>创建时间</th><th>操作</th></tr></thead>
           <tbody>
             ${state.adminOrders.map((order) => `
               <tr>
@@ -450,15 +602,22 @@ function renderAdminOrders() {
                 <td>${esc(order.planName || order.planId)}</td>
                 <td>${esc(order.durationLabel)}（${order.days} 天）</td>
                 <td>${esc(fmtMoney(order.amountCents))}</td>
-                <td>${orderStatusBadge(order.status)}</td>
+                <td>${order.paymentMethod === 'wechat' ? '微信支付' : '线下'}</td>
+                <td>
+                  ${orderStatusBadge(order.status)}
+                  ${order.transactionId ? `<div class="muted small mono">${esc(order.transactionId)}</div>` : ''}
+                  ${order.paymentError ? `<div class="muted small" style="color:var(--red)">${esc(order.paymentError)}</div>` : ''}
+                </td>
                 <td>${esc(fmtDate(order.createdAt))}</td>
                 <td>
-                  ${order.status === 'pending' ? `
-                    <div class="actions-row">
+                  <div class="actions-row">
+                    ${['pending', 'failed'].includes(order.status) ? `
                       <button class="btn small primary" data-pay-order="${esc(order.id)}">标记已支付</button>
                       <button class="btn small danger" data-cancel-order="${esc(order.id)}">取消</button>
-                    </div>
-                  ` : `<span class="muted small">${esc(order.paidAt ? '已处理 ' + fmtDate(order.paidAt) : '-')}</span>`}
+                    ` : ''}
+                    ${order.paymentMethod === 'wechat' && ['pending', 'failed'].includes(order.status) ? `<button class="btn small" data-admin-sync-order="${esc(order.id)}">同步微信状态</button>` : ''}
+                    ${order.status === 'paid' ? `<span class="muted small">${esc(order.paidAt ? fmtDate(order.paidAt) : '已支付')}</span>` : ''}
+                  </div>
                 </td>
               </tr>
             `).join('')}
@@ -556,18 +715,95 @@ function renderAdminCodes() {
 
 function renderAdminSettings() {
   const s = state.adminSettings || {};
+  const reg = s.registration || {};
+  const email = s.email || {};
+  const wx = s.wechatPay || {};
+  const mg = s.mcpGateway || {};
+  const mgDays = mg.keyTtlSec ? Number((Number(mg.keyTtlSec) / 86400).toFixed(2)) : 0;
+  const notifyDefault = 'https://accounts.example.com/accounts/api/payments/wechat/notify';
   return `
-    <div class="page-head"><div><h2>系统设置</h2><p>试用时长、凭证有效期等全局配置。</p></div></div>
-    <div class="card">
-      <form id="settings-form" class="grid-2">
-        <div class="field"><label>新用户默认试用天数</label><input type="number" name="trialDays" min="0" max="3650" value="${esc(s.trialDays ?? 7)}" /></div>
-        <div class="field"><label>试用套餐</label><select name="trialPlanId">${state.plans.map((p) => `<option value="${esc(p.id)}" ${s.trialPlanId === p.id ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}</select></div>
-        <div class="field"><label>访问凭证有效期（秒）</label><input type="number" name="tokenTtlSec" min="30" value="${esc(s.tokenTtlSec ?? 3600)}" /></div>
-        <div class="field"><label>登录会话有效期（秒）</label><input type="number" name="sessionTtlSec" min="30" value="${esc(s.sessionTtlSec ?? 604800)}" /></div>
-        <div class="field"><label>忽略/安装注册凭证有效期（秒）</label><input type="number" name="enrollmentTtlSec" min="30" value="${esc(s.enrollmentTtlSec ?? 86400)}" /></div>
-        <div class="field" style="justify-content:flex-end"><button class="btn primary" type="submit">保存设置</button></div>
-      </form>
-    </div>
+    <div class="page-head"><div><h2>系统设置</h2><p>试用、注册邮件、微信支付和 MCP 网关配置；保存后立即生效。</p></div></div>
+    <form id="settings-form">
+      <div class="card">
+        <h3>基础设置</h3>
+        <div class="grid-2">
+          <div class="field"><label>新用户默认试用天数</label><input type="number" name="trialDays" min="0" max="3650" value="${esc(s.trialDays ?? 7)}" /></div>
+          <div class="field"><label>试用套餐</label><select name="trialPlanId">${state.plans.map((p) => `<option value="${esc(p.id)}" ${s.trialPlanId === p.id ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}</select></div>
+          <div class="field"><label>访问凭证有效期（秒）</label><input type="number" name="tokenTtlSec" min="30" value="${esc(s.tokenTtlSec ?? 3600)}" /></div>
+          <div class="field"><label>登录会话有效期（秒）</label><input type="number" name="sessionTtlSec" min="30" value="${esc(s.sessionTtlSec ?? 604800)}" /></div>
+          <div class="field"><label>安装注册凭证有效期（秒）</label><input type="number" name="enrollmentTtlSec" min="30" value="${esc(s.enrollmentTtlSec ?? 86400)}" /></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>注册与邮箱验证 <span class="badge ${reg.enabled ? 'green' : ''}">${reg.enabled ? '已开启' : '默认关闭'}</span> <span class="badge ${s.emailConfigured ? 'green' : 'yellow'}">${s.emailConfigured ? 'SMTP 已配置' : 'SMTP 未配置'}</span></h3>
+        <p class="card-sub">默认关闭注册；开启后用户在登录页通过邮箱验证码注册。保存后立即生效。</p>
+        <div class="form-row" style="margin-bottom:12px">
+          <label style="display:flex;align-items:center;gap:6px;font-size:13px"><input type="checkbox" name="regEnabled" ${reg.enabled ? 'checked' : ''} /> 允许新用户注册</label>
+        </div>
+        <div class="form-row" style="margin-bottom:14px">
+          <div class="field"><label>验证码有效期（秒）</label><input type="number" name="codeTtlSec" min="60" max="3600" value="${esc(reg.codeTtlSec ?? 600)}" /></div>
+          <div class="field"><label>重发冷却（秒）</label><input type="number" name="resendCooldownSec" min="10" max="3600" value="${esc(reg.resendCooldownSec ?? 60)}" /></div>
+          <div class="field"><label>每邮箱每小时上限</label><input type="number" name="maxCodesPerHour" min="1" max="100" value="${esc(reg.maxCodesPerHour ?? 5)}" /></div>
+        </div>
+        <div class="grid-2">
+          <div class="field"><label>SMTP 主机</label><input type="text" name="emailHost" value="${esc(email.host || '')}" placeholder="例如 smtp.qq.com" /></div>
+          <div class="field"><label>SMTP 端口</label><input type="number" name="emailPort" min="1" max="65535" value="${esc(email.port ?? 465)}" /></div>
+          <div class="field"><label>SMTP 用户名</label><input type="text" name="emailUser" value="${esc(email.user || '')}" placeholder="发件账号" /></div>
+          <div class="field"><label>SMTP 密码/授权码 ${email.hasPassword ? '（已配置）' : ''}</label><input type="password" name="emailPassword" value="" placeholder="${email.hasPassword ? '已配置，留空保持不变' : 'SMTP 密码或授权码'}" /></div>
+          <div class="field"><label>发件人邮箱</label><input type="email" name="emailFrom" value="${esc(email.from || '')}" placeholder="例如 noreply@example.com" /></div>
+          <div class="field"><label>发件人名称</label><input type="text" name="emailFromName" value="${esc(email.fromName || 'Ops Hub')}" /></div>
+        </div>
+        <div class="actions-row" style="margin-top:8px">
+          <label style="display:flex;align-items:center;gap:6px;font-size:13px"><input type="checkbox" name="emailSecure" ${email.secure !== false ? 'checked' : ''} /> 直连 SSL（如 465）</label>
+          <label style="display:flex;align-items:center;gap:6px;font-size:13px"><input type="checkbox" name="emailRequireTls" ${email.requireTls ? 'checked' : ''} /> 明文端口强制 STARTTLS（如 587）</label>
+          <button type="button" class="btn small" data-action="test-email">发送测试邮件</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>微信支付 <span class="badge ${s.wechatPayConfigured ? 'green' : 'yellow'}">${s.wechatPayConfigured ? '已配置可用' : '未配置 / 手动订单'}</span></h3>
+        <p class="card-sub">填写全部字段后自动启用微信 Native 扫码支付；未配置时订单仍可由管理员手动确认收款。回调地址填 <span class="mono">${esc(wx.notifyUrl || notifyDefault)}</span>。</p>
+        <div class="grid-2">
+          <div class="field"><label>AppID</label><input type="text" name="wxAppId" value="${esc(wx.appId || '')}" placeholder="微信支付关联的 AppID" /></div>
+          <div class="field"><label>商户号 mchId</label><input type="text" name="wxMchId" value="${esc(wx.mchId || '')}" placeholder="商户号" /></div>
+          <div class="field"><label>APIv3 密钥 ${wx.hasApiV3Key ? '（已配置）' : ''}</label><input type="password" name="wxApiV3Key" value="" placeholder="${wx.hasApiV3Key ? '已配置，留空保持不变' : '32 位 APIv3 密钥'}" /></div>
+          <div class="field"><label>商户证书序列号</label><input type="text" name="wxMerchantSerialNo" value="${esc(wx.merchantSerialNo || '')}" /></div>
+          <div class="field"><label>平台证书序列号（可选）</label><input type="text" name="wxPlatformSerialNo" value="${esc(wx.platformSerialNo || '')}" /></div>
+          <div class="field"><label>回调地址 notifyUrl</label><input type="text" name="wxNotifyUrl" value="${esc(wx.notifyUrl || '')}" placeholder="${esc(notifyDefault)}" /></div>
+          <div class="field"><label>API 基地址</label><input type="text" name="wxApiBase" value="${esc(wx.apiBase || 'https://api.mch.weixin.qq.com')}" /></div>
+        </div>
+        <div class="field">
+          <label>商户私钥 PEM（apiclient_key.pem） ${wx.hasMerchantPrivateKey ? '（已配置，留空保持不变）' : ''}</label>
+          <textarea name="wxMerchantPrivateKey" rows="4" placeholder="${wx.hasMerchantPrivateKey ? '已配置，留空保持不变' : '-----BEGIN PRIVATE KEY-----\n...\n-----END PRIVATE KEY-----'}"></textarea>
+        </div>
+        <div class="field">
+          <label>微信支付平台证书/公钥 PEM ${wx.hasPlatformPublicKey ? '（已配置，留空保持不变）' : ''}</label>
+          <textarea name="wxPlatformPublicKey" rows="4" placeholder="${wx.hasPlatformPublicKey ? '已配置，留空保持不变' : '-----BEGIN CERTIFICATE-----\n...或 BEGIN PUBLIC KEY...'}"></textarea>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>MCP 网关（隐藏真实 MCP 域名）</h3>
+        <p class="card-sub">用户只拿到账号中心的 MCP 地址和用户 Key；服务端按这里配置的真实域名/IP 转发，支持填 IP 直连 + 域名做 Host/SNI。</p>
+        <div class="form-row" style="margin-bottom:10px">
+          <label style="display:flex;align-items:center;gap:6px;font-size:13px"><input type="checkbox" name="mgEnabled" ${mg.enabled !== false ? 'checked' : ''} /> 启用 MCP 网关</label>
+        </div>
+        <div class="grid-2">
+          <div class="field"><label>真实 MCP 协议</label><select name="mgScheme"><option value="https" ${mg.upstreamScheme !== 'http' ? 'selected' : ''}>https</option><option value="http" ${mg.upstreamScheme === 'http' ? 'selected' : ''}>http</option></select></div>
+          <div class="field"><label>真实 MCP 域名</label><input type="text" name="mgDomain" value="${esc(mg.upstreamDomain || '')}" placeholder="例如 mcp.example.com" /></div>
+          <div class="field"><label>真实 MCP IP（可选，填了直连该 IP）</label><input type="text" name="mgIp" value="${esc(mg.upstreamIp || '')}" placeholder="例如 203.0.113.10" /></div>
+          <div class="field"><label>真实 MCP 端口</label><input type="number" name="mgPort" min="1" max="65535" value="${esc(mg.upstreamPort ?? 443)}" /></div>
+          <div class="field"><label>真实 MCP 路径</label><input type="text" name="mgPath" value="${esc(mg.upstreamPath || '/mcp')}" placeholder="/ops/mcp" /></div>
+          <div class="field"><label>对外网关地址（展示给用户）</label><input type="text" name="mgPublicUrl" value="${esc(mg.publicUrl || '')}" placeholder="https://accounts.example.com/accounts/mcp" /></div>
+          <div class="field"><label>MCP Key 最长有效期（天，0=跟随订阅）</label><input type="number" name="mgKeyTtlDays" min="0" step="1" value="${esc(mgDays)}" /></div>
+        </div>
+      </div>
+
+      <div style="display:flex;justify-content:flex-end;gap:8px">
+        <button class="btn primary" type="submit">保存全部设置</button>
+      </div>
+    </form>
   `;
 }
 
@@ -617,6 +853,7 @@ function render() {
   }
   if (!state.user) {
     app.innerHTML = renderLogin();
+    updateCodeButton();
     return;
   }
   app.innerHTML = `
@@ -657,6 +894,7 @@ async function reloadCurrent() {
   try {
     await refreshMe();
     await loadBase();
+    await refreshMcpKeys();
     if (state.activeTab === 'orders') await refreshOrders();
     else if (state.activeTab.startsWith('admin-')) {
       await refreshAdminData(state.activeTab);
@@ -675,12 +913,102 @@ async function postLogin(username, password) {
     state.user = data.user;
     state.entitlement = data.entitlement;
     await loadBase();
+    await refreshMcpKeys();
     state.activeTab = 'overview';
     render();
   } catch (error) {
     state.authError = error.message;
     render();
   }
+}
+
+function closeWechatModal() {
+  if (wechatPollTimer) {
+    clearInterval(wechatPollTimer);
+    wechatPollTimer = null;
+  }
+  if (wechatModal) {
+    wechatModal.remove();
+    wechatModal = null;
+  }
+}
+
+function updateWechatModalStatus(text, color = 'var(--muted)') {
+  const el = document.querySelector('#wechat-pay-status');
+  if (el) {
+    el.textContent = text;
+    el.style.color = color;
+  }
+}
+
+async function syncWechatOrder(orderId, { admin = false } = {}) {
+  try {
+    const data = await api(admin ? `admin/orders/${encodeURIComponent(orderId)}/sync` : `orders/${encodeURIComponent(orderId)}/sync`, {
+      method: 'POST',
+      body: {},
+    });
+    if (data.paid) {
+      updateWechatModalStatus('支付成功，正在开通订阅...', 'var(--green)');
+      closeWechatModal();
+      toast('支付成功，订阅已开通/顺延');
+      await refreshMe();
+      await loadBase();
+      if (state.activeTab === 'admin-orders') await refreshAdminData('admin-orders');
+      if (state.activeTab === 'orders') await refreshOrders();
+      render();
+      return true;
+    }
+    updateWechatModalStatus(`等待支付（${data.tradeState || '未支付'}）`, 'var(--yellow)');
+    return false;
+  } catch (error) {
+    updateWechatModalStatus(`查询失败：${error.message}`, 'var(--red)');
+    return false;
+  }
+}
+
+function openWechatModal(order) {
+  closeWechatModal();
+  if (!order?.wechatCodeUrl) {
+    toast('订单没有可用的微信支付码', 'warn');
+    return;
+  }
+  const mask = document.createElement('div');
+  mask.className = 'modal-mask';
+  mask.innerHTML = `
+    <div class="modal" style="width:min(440px,100%)">
+      <h3>微信扫码支付</h3>
+      <div class="stat-line"><span class="k">订单</span><span class="mono">${esc(order.id)}</span></div>
+      <div class="stat-line"><span class="k">套餐</span><span>${esc(order.planName)} · ${esc(order.durationLabel)}</span></div>
+      <div class="stat-line"><span class="k">金额</span><b>${esc(fmtMoney(order.amountCents))}</b></div>
+      <div id="wechat-qr" style="display:flex;justify-content:center;padding:12px;background:#fff;border-radius:10px;margin:12px 0"></div>
+      <div id="wechat-pay-status" style="text-align:center;font-size:13px;color:var(--yellow);margin-bottom:8px">请使用微信扫一扫完成支付，支付成功后自动开通</div>
+      <div class="modal-actions">
+        <button type="button" class="btn" data-close-wechat>关闭</button>
+        <button type="button" class="btn primary" data-sync-wechat>我已支付，刷新状态</button>
+      </div>
+    </div>
+  `;
+  document.body.appendChild(mask);
+  wechatModal = mask;
+  const qrBox = mask.querySelector('#wechat-qr');
+  try {
+    if (typeof qrcode !== 'function') throw new Error('QR library missing');
+    const qr = qrcode(0, 'M');
+    qr.addData(order.wechatCodeUrl);
+    qr.make();
+    qrBox.innerHTML = qr.createSvgTag({ cellSize: 5, margin: 2, scalable: true });
+  } catch {
+    qrBox.innerHTML = `<div class="mono small" style="color:#111;padding:10px;word-break:break-all">${esc(order.wechatCodeUrl)}</div>`;
+  }
+  mask.querySelector('[data-close-wechat]').addEventListener('click', closeWechatModal);
+  mask.querySelector('[data-sync-wechat]').addEventListener('click', () => syncWechatOrder(order.id));
+  mask.addEventListener('click', (event) => {
+    if (event.target === mask) closeWechatModal();
+  });
+  wechatPollTimer = setInterval(() => {
+    if (!wechatModal) return;
+    syncWechatOrder(order.id);
+  }, 4000);
 }
 
 function openModal({ title, fields, submitText = '确定', danger = false, onSubmit }) {
@@ -750,6 +1078,13 @@ $('#app').addEventListener('click', async (event) => {
     await switchTab(tabBtn.dataset.tab);
     return;
   }
+  const authModeBtn = event.target.closest('[data-auth-mode]');
+  if (authModeBtn) {
+    state.authMode = authModeBtn.dataset.authMode === 'register' ? 'register' : 'login';
+    state.authError = '';
+    render();
+    return;
+  }
   const copyBtn = event.target.closest('[data-copy]');
   if (copyBtn) {
     await copyFromSelector(copyBtn.dataset.copy);
@@ -760,10 +1095,17 @@ $('#app').addEventListener('click', async (event) => {
     buyBtn.disabled = true;
     try {
       const data = await api('orders', { method: 'POST', body: { planId: buyBtn.dataset.buyPlan, durationId: buyBtn.dataset.buyDuration } });
-      toast(data.message || '订单已创建');
-      state.activeTab = 'orders';
-      await refreshOrders();
-      render();
+      const order = data.order;
+      if (order?.wechatCodeUrl) {
+        await refreshOrders();
+        openWechatModal(order);
+        buyBtn.disabled = false;
+      } else {
+        toast(data.message || '订单已创建');
+        state.activeTab = 'orders';
+        await refreshOrders();
+        render();
+      }
     } catch (error) {
       toast(error.message, 'error');
       buyBtn.disabled = false;
@@ -773,12 +1115,138 @@ $('#app').addEventListener('click', async (event) => {
   const action = event.target.closest('[data-action]')?.dataset.action;
   if (action === 'logout') {
     try { await api('auth/logout', { method: 'POST' }); } catch { /* ignore */ }
+    closeWechatModal();
     state.user = null;
     state.entitlement = null;
     state.activeTab = 'overview';
     state.tokenData = null;
     state.enrollData = null;
+    state.mcpKeys = [];
+    state.mcpCreated = null;
+    state.authError = '';
+    state.authMode = 'login';
+    await loadAuthConfig();
     render();
+    return;
+  }
+  if (action === 'send-code') {
+    const emailInput = $('#register-email');
+    const email = emailInput?.value.trim();
+    if (!email) return toast('请先填写邮箱', 'warn');
+    const btn = event.target.closest('[data-action="send-code"]');
+    if (btn) btn.disabled = true;
+    try {
+      const data = await api('auth/send-register-code', { method: 'POST', body: { email } });
+      toast(data.message || '验证码已发送');
+      state.codeCooldownUntil = Date.now() + (Number(data.cooldownSec) || 60) * 1000;
+      clearInterval(codeTimer);
+      codeTimer = setInterval(() => {
+        updateCodeButton();
+        if (Date.now() >= state.codeCooldownUntil) {
+          clearInterval(codeTimer);
+          codeTimer = null;
+        }
+      }, 1000);
+      updateCodeButton();
+    } catch (error) {
+      toast(error.message, 'error');
+      if (btn) btn.disabled = false;
+    }
+    return;
+  }
+  if (action === 'create-mcp-key') {
+    openModal({
+      title: '生成 MCP Key',
+      fields: [{ name: 'label', label: '备注（例如：我的电脑 / Claude）', type: 'text', value: '' }],
+      submitText: '生成',
+      onSubmit: async (values) => {
+        const data = await api('mcp-keys', { method: 'POST', body: { label: values.label || '' } });
+        state.mcpCreated = data;
+        await refreshMcpKeys();
+        render();
+        toast('MCP Key 已生成，请立即保存');
+      },
+    });
+    return;
+  }
+  const revokeKeyBtn = event.target.closest('[data-revoke-mcp-key]');
+  if (revokeKeyBtn) {
+    if (!window.confirm('撤销后使用该 Key 的客户端会立即无法调用 MCP，确定撤销？')) return;
+    try {
+      await api(`mcp-keys/${encodeURIComponent(revokeKeyBtn.dataset.revokeMcpKey)}/revoke`, { method: 'POST', body: {} });
+      toast('MCP Key 已撤销');
+      await refreshMcpKeys();
+      render();
+    } catch (error) {
+      toast(error.message, 'error');
+    }
+    return;
+  }
+  const showWechatBtn = event.target.closest('[data-show-wechat-order]');
+  if (showWechatBtn) {
+    const order = state.orders.find((item) => item.id === showWechatBtn.dataset.showWechatOrder);
+    if (order) openWechatModal(order);
+    return;
+  }
+  const syncOrderBtn = event.target.closest('[data-sync-order]');
+  if (syncOrderBtn) {
+    try {
+      await api(`orders/${encodeURIComponent(syncOrderBtn.dataset.syncOrder)}/sync`, { method: 'POST', body: {} });
+      toast('已刷新订单状态');
+      await refreshOrders();
+      await refreshMe();
+      render();
+    } catch (error) {
+      toast(error.message, 'error');
+    }
+    return;
+  }
+  const adminSyncBtn = event.target.closest('[data-admin-sync-order]');
+  if (adminSyncBtn) {
+    try {
+      const data = await api(`admin/orders/${encodeURIComponent(adminSyncBtn.dataset.adminSyncOrder)}/sync`, { method: 'POST', body: {} });
+      toast(data.paid ? '订单已支付，订阅已开通' : `当前状态：${data.tradeState || '未支付'}`);
+      await refreshAdminData('admin-orders');
+      render();
+    } catch (error) {
+      toast(error.message, 'error');
+    }
+    return;
+  }
+  if (action === 'test-email') {
+    openModal({
+      title: '发送测试邮件',
+      fields: [{ name: 'to', label: '收件邮箱', type: 'email', value: '', required: true }],
+      submitText: '发送',
+      onSubmit: async (values) => {
+        await api('admin/test-email', { method: 'POST', body: { to: values.to } });
+        toast('测试邮件已发送');
+      },
+    });
+    return;
+  }
+  const editUserBtn = event.target.closest('[data-edit-user]');
+  if (editUserBtn) {
+    const user = state.adminUsers.find((u) => u.id === editUserBtn.dataset.editUser);
+    if (!user) return;
+    openModal({
+      title: `编辑用户：${user.username}`,
+      fields: [
+        { name: 'displayName', label: '显示名', type: 'text', value: user.displayName || '' },
+        { name: 'email', label: '邮箱', type: 'email', value: user.email || '' },
+        { name: 'role', label: '角色', type: 'select', options: [{ value: 'user', label: '普通用户' }, { value: 'admin', label: '管理员' }], value: user.role },
+      ],
+      submitText: '保存',
+      onSubmit: async (values) => {
+        await api(`admin/users/${encodeURIComponent(user.id)}`, {
+          method: 'PATCH',
+          body: { displayName: values.displayName, email: values.email, role: values.role },
+        });
+        toast('用户信息已更新');
+        await refreshAdminData('admin-users');
+        render();
+      },
+    });
     return;
   }
   if (action === 'reload') {
@@ -906,6 +1374,34 @@ $('#app').addEventListener('submit', async (event) => {
     await postLogin(fd.get('username'), fd.get('password'));
     return;
   }
+  if (form.id === 'register-form') {
+    event.preventDefault();
+    const fd = new FormData(form);
+    try {
+      const data = await api('auth/register', {
+        method: 'POST',
+        body: {
+          username: fd.get('username'),
+          displayName: fd.get('displayName'),
+          email: fd.get('email'),
+          code: fd.get('code'),
+          password: fd.get('password'),
+        },
+      });
+      state.user = data.user;
+      state.entitlement = data.entitlement;
+      state.authError = '';
+      state.authMode = 'login';
+      await loadBase();
+      await refreshMcpKeys();
+      state.activeTab = 'overview';
+      render();
+      toast('注册成功，已自动登录');
+    } catch (error) {
+      toast(error.message, 'error');
+    }
+    return;
+  }
   if (form.id === 'create-user-form') {
     event.preventDefault();
     const fd = new FormData(form);
@@ -913,6 +1409,7 @@ $('#app').addEventListener('submit', async (event) => {
       const body = {
         username: fd.get('username'),
         displayName: fd.get('displayName'),
+        email: fd.get('email') || undefined,
         role: fd.get('role'),
         password: fd.get('password') || undefined,
       };
@@ -984,19 +1481,56 @@ $('#app').addEventListener('submit', async (event) => {
   if (form.id === 'settings-form') {
     event.preventDefault();
     const fd = new FormData(form);
+    const checkbox = (name) => Boolean(form.querySelector(`[name="${name}"]`)?.checked);
+    const body = {
+      trialDays: Number(fd.get('trialDays')),
+      trialPlanId: fd.get('trialPlanId'),
+      tokenTtlSec: Number(fd.get('tokenTtlSec')),
+      sessionTtlSec: Number(fd.get('sessionTtlSec')),
+      enrollmentTtlSec: Number(fd.get('enrollmentTtlSec')),
+      registration: {
+        enabled: checkbox('regEnabled'),
+        codeTtlSec: Number(fd.get('codeTtlSec')),
+        resendCooldownSec: Number(fd.get('resendCooldownSec')),
+        maxCodesPerHour: Number(fd.get('maxCodesPerHour')),
+      },
+      email: {
+        host: fd.get('emailHost') || '',
+        port: Number(fd.get('emailPort')),
+        secure: checkbox('emailSecure'),
+        requireTls: checkbox('emailRequireTls'),
+        user: fd.get('emailUser') || '',
+        password: fd.get('emailPassword') || '',
+        from: fd.get('emailFrom') || '',
+        fromName: fd.get('emailFromName') || '',
+      },
+      wechatPay: {
+        appId: fd.get('wxAppId') || '',
+        mchId: fd.get('wxMchId') || '',
+        apiV3Key: fd.get('wxApiV3Key') || '',
+        merchantSerialNo: fd.get('wxMerchantSerialNo') || '',
+        merchantPrivateKey: fd.get('wxMerchantPrivateKey') || '',
+        platformSerialNo: fd.get('wxPlatformSerialNo') || '',
+        platformPublicKey: fd.get('wxPlatformPublicKey') || '',
+        notifyUrl: fd.get('wxNotifyUrl') || '',
+        apiBase: fd.get('wxApiBase') || '',
+      },
+      mcpGateway: {
+        enabled: checkbox('mgEnabled'),
+        upstreamScheme: fd.get('mgScheme') || 'https',
+        upstreamDomain: fd.get('mgDomain') || '',
+        upstreamIp: fd.get('mgIp') || '',
+        upstreamPort: Number(fd.get('mgPort')),
+        upstreamPath: fd.get('mgPath') || '/mcp',
+        publicUrl: fd.get('mgPublicUrl') || '',
+        keyTtlSec: Math.round(Number(fd.get('mgKeyTtlDays') || 0) * 86400),
+      },
+    };
     try {
-      await api('admin/settings', {
-        method: 'PUT',
-        body: {
-          trialDays: Number(fd.get('trialDays')),
-          trialPlanId: fd.get('trialPlanId'),
-          tokenTtlSec: Number(fd.get('tokenTtlSec')),
-          sessionTtlSec: Number(fd.get('sessionTtlSec')),
-          enrollmentTtlSec: Number(fd.get('enrollmentTtlSec')),
-        },
-      });
+      await api('admin/settings', { method: 'PUT', body });
       toast('设置已保存');
       await refreshAdminData('admin-settings');
+      await loadAuthConfig();
       await loadBase();
       render();
     } catch (error) {

@@ -1,0 +1,542 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import { createAccountsServer } from '../server.js';
+import { verifyCompactToken } from '../security.js';
+
+async function startApp(t, configOverride = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ops-accounts-feat-'));
+  const config = {
+    host: '127.0.0.1',
+    port: 0,
+    dataDir: path.join(dir, 'data'),
+    frontendDir: path.resolve(import.meta.dirname, '..', '..', 'frontend'),
+    cookieSecure: false,
+    auth: {
+      issuer: 'ops-accounts',
+      audience: 'ops-hub',
+      sessionTtlSec: 3600,
+      tokenTtlSec: 3600,
+      enrollmentTtlSec: 3600,
+      mcpCapabilityTtlSec: 300,
+    },
+    trial: { days: 7, planId: 'basic' },
+    core: {
+      agentUrl: 'wss://example.test/agent',
+      opsUiUrl: 'https://example.test/ops/',
+      downloadsUrl: 'https://example.test/downloads/',
+    },
+    bootstrapAdmin: { username: 'admin', password: 'AdminPass123!', displayName: 'Admin' },
+    __file: path.join(dir, 'config.json'),
+    __baseDir: dir,
+    __colors: {
+      keysDir: path.join(dir, 'data', 'keys'),
+      accountsFile: path.join(dir, 'data', 'accounts.json'),
+      auditFile: path.join(dir, 'data', 'audit.jsonl'),
+    },
+    ...configOverride,
+  };
+  const app = createAccountsServer({ config, logger: { info() {}, warn() {}, error() {} } });
+  await new Promise((resolve) => app.server.listen(0, '127.0.0.1', resolve));
+  const port = app.server.address().port;
+  t.after(async () => {
+    await app.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  return { app, base: `http://127.0.0.1:${port}`, config };
+}
+
+async function call(base, pathname, { method = 'GET', body, token, headers: extraHeaders } = {}) {
+  const headers = { ...(extraHeaders || {}) };
+  if (body !== undefined && !headers['Content-Type']) headers['Content-Type'] = 'application/json';
+  if (token) headers.Authorization = `Bearer ${token}`;
+  const res = await fetch(base + pathname, {
+    method,
+    headers,
+    body: body !== undefined ? (typeof body === 'string' || Buffer.isBuffer(body) ? body : JSON.stringify(body)) : undefined,
+  });
+  const text = await res.text();
+  let data = null;
+  try { data = JSON.parse(text); } catch { data = text; }
+  return { status: res.status, data, headers: res.headers };
+}
+
+async function loginAdmin(base) {
+  const res = await call(base, '/api/auth/login', { method: 'POST', body: { username: 'admin', password: 'AdminPass123!' } });
+  assert.equal(res.status, 200);
+  return res.data.token;
+}
+
+async function createAndLoginUser(base, adminToken, username) {
+  const created = await call(base, '/api/admin/users', {
+    method: 'POST',
+    token: adminToken,
+    body: { username, password: 'UserPass123!', email: `${username}@test.local` },
+  });
+  assert.equal(created.status, 200);
+  const login = await call(base, '/api/auth/login', { method: 'POST', body: { username, password: 'UserPass123!' } });
+  assert.equal(login.status, 200);
+  return { user: login.data.user, token: login.data.token };
+}
+
+// ---------- Mock SMTP server ----------
+function startMockSmtp() {
+  const messages = [];
+  let resolveNext = null;
+  const server = net.createServer((socket) => {
+    socket.write('220 mock-smtp ready\r\n');
+    let buffer = '';
+    let inData = false;
+    let dataLines = [];
+    let authStep = 0;
+    const onLine = (line) => {
+      if (inData) {
+        if (line === '.') {
+          inData = false;
+          const raw = dataLines.join('\r\n');
+          dataLines = [];
+          messages.push(raw);
+          if (resolveNext) {
+            const fn = resolveNext;
+            resolveNext = null;
+            fn(raw);
+          }
+          socket.write('250 queued\r\n');
+        } else {
+          dataLines.push(line.startsWith('..') ? line.slice(1) : line);
+        }
+        return;
+      }
+      if (authStep === 1) {
+        authStep = 2;
+        socket.write('334 UGFzc3dvcmQ6\r\n');
+        return;
+      }
+      if (authStep === 2) {
+        authStep = 0;
+        socket.write('235 auth ok\r\n');
+        return;
+      }
+      const upper = line.toUpperCase();
+      if (upper.startsWith('EHLO') || upper.startsWith('HELO')) {
+        socket.write('250-mock-smtp\r\n250 AUTH LOGIN PLAIN\r\n');
+      } else if (upper.startsWith('AUTH LOGIN')) {
+        authStep = 1;
+        socket.write('334 VXNlcm5hbWU6\r\n');
+      } else if (upper.startsWith('AUTH PLAIN')) {
+        socket.write('235 auth ok\r\n');
+      } else if (upper.startsWith('MAIL FROM') || upper.startsWith('RCPT TO')) {
+        socket.write('250 ok\r\n');
+      } else if (upper === 'DATA') {
+        inData = true;
+        socket.write('354 end with .\r\n');
+      } else if (upper === 'QUIT') {
+        socket.write('221 bye\r\n');
+        socket.end();
+      } else {
+        socket.write('250 ok\r\n');
+      }
+    };
+    socket.on('data', (chunk) => {
+      buffer += chunk.toString('utf8');
+      for (;;) {
+        const idx = buffer.indexOf('\r\n');
+        if (idx < 0) break;
+        const line = buffer.slice(0, idx);
+        buffer = buffer.slice(idx + 2);
+        onLine(line);
+      }
+    });
+  });
+  return new Promise((resolve) => {
+    server.listen(0, '127.0.0.1', () => {
+      resolve({
+        port: server.address().port,
+        messages,
+        nextMessage() {
+          if (messages.length) return Promise.resolve(messages.shift());
+          return new Promise((res) => { resolveNext = res; });
+        },
+        close: () => new Promise((r) => server.close(() => r())),
+      });
+    });
+  });
+}
+
+function extractCodeFromMail(raw) {
+  const match = /Content-Transfer-Encoding: base64\r\n\r\n([\s\S]*?)(?:\r\n--|\r\n?$)/.exec(raw);
+  assert.ok(match, 'mail body not found');
+  const decoded = Buffer.from(match[1].replace(/\s+/g, ''), 'base64').toString('utf8');
+  const code = /验证码是：(\d{6})/.exec(decoded);
+  assert.ok(code, `code not found in ${decoded}`);
+  return code[1];
+}
+
+test('registration defaults off; enable + email code registration works', async (t) => {
+  const smtp = await startMockSmtp();
+  t.after(() => smtp.close());
+  const { base } = await startApp(t);
+  const adminToken = await loginAdmin(base);
+
+  let authCfg = await call(base, '/api/auth/config');
+  assert.equal(authCfg.data.registrationEnabled, false);
+  let res = await call(base, '/api/auth/send-register-code', { method: 'POST', body: { email: 'new@test.local' } });
+  assert.equal(res.status, 403);
+  res = await call(base, '/api/auth/register', { method: 'POST', body: { username: 'newuser', email: 'new@test.local', code: '123456', password: 'NewPass123!' } });
+  assert.equal(res.status, 403);
+
+  const saved = await call(base, '/api/admin/settings', {
+    method: 'PUT',
+    token: adminToken,
+    body: {
+      registration: { enabled: true, codeTtlSec: 600, resendCooldownSec: 10, maxCodesPerHour: 5 },
+      email: {
+        host: '127.0.0.1',
+        port: smtp.port,
+        secure: false,
+        requireTls: false,
+        user: 'smtp-user',
+        password: 'smtp-pass',
+        from: 'noreply@test.local',
+        fromName: 'Ops Hub',
+      },
+    },
+  });
+  assert.equal(saved.status, 200);
+  assert.equal(saved.data.settings.registration.enabled, true);
+  assert.equal(saved.data.settings.email.hasPassword, true);
+  assert.equal(saved.data.settings.emailConfigured, true);
+  assert.equal(saved.data.settings.email.password, '');
+  authCfg = await call(base, '/api/auth/config');
+  assert.equal(authCfg.data.registrationEnabled, true);
+  assert.equal(authCfg.data.emailConfigured, true);
+
+  res = await call(base, '/api/auth/send-register-code', { method: 'POST', body: { email: 'New@Test.Local' } });
+  assert.equal(res.status, 200);
+  const mail = await smtp.nextMessage();
+  const code = extractCodeFromMail(mail);
+  assert.match(mail, /Subject: =\?UTF-8\?B\?/);
+
+  // wrong code rejected
+  res = await call(base, '/api/auth/register', {
+    method: 'POST',
+    body: { username: 'newuser', email: 'new@test.local', code: code === '000000' ? '111111' : '000000', password: 'NewPass123!' },
+  });
+  assert.equal(res.status, 400);
+
+  res = await call(base, '/api/auth/register', {
+    method: 'POST',
+    body: { username: 'newuser', email: 'new@test.local', code, password: 'NewPass123!', displayName: 'New User' },
+  });
+  assert.equal(res.status, 200);
+  assert.ok(res.data.token);
+  assert.equal(res.data.user.username, 'newuser');
+  assert.equal(res.data.user.email, 'new@test.local');
+  assert.equal(res.data.entitlement.kind, 'trial');
+  assert.ok(res.data.entitlement.capabilities.includes('mcp.invoke'));
+
+  // login with email works
+  const login = await call(base, '/api/auth/login', { method: 'POST', body: { username: 'new@test.local', password: 'NewPass123!' } });
+  assert.equal(login.status, 200);
+  assert.equal(login.data.user.username, 'newuser');
+
+  // duplicate email cannot request code again
+  res = await call(base, '/api/auth/send-register-code', { method: 'POST', body: { email: 'new@test.local' } });
+  assert.equal(res.status, 409);
+});
+
+function signWechatRequestForTest(method, urlPath, body, { mchId, serialNo, privateKey, timestamp, nonce }) {
+  const message = `${method}\n${urlPath}\n${timestamp}\n${nonce}\n${body}\n`;
+  const signature = crypto.createSign('RSA-SHA256').update(message, 'utf8').sign(privateKey, 'base64');
+  return `WECHATPAY2-SHA256-RSA2048 mchid="${mchId}",nonce_str="${nonce}",signature="${signature}",timestamp="${timestamp}",serial_no="${serialNo}"`;
+}
+
+test('WeChat Pay native order creation, signed callback activation, sync and idempotency', async (t) => {
+  const merchantKeys = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const platformKeys = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const merchantPrivateKey = merchantKeys.privateKey.export({ type: 'pkcs8', format: 'pem' });
+  const merchantPublicKey = merchantKeys.publicKey.export({ type: 'spki', format: 'pem' });
+  const platformPrivateKey = platformKeys.privateKey.export({ type: 'pkcs8', format: 'pem' });
+  const platformPublicKey = platformKeys.publicKey.export({ type: 'spki', format: 'pem' });
+  const apiV3Key = '0123456789abcdef0123456789abcdef';
+  const mchId = '1900000001';
+  const appId = 'wx-test-app';
+  const requests = [];
+  const orderTotals = new Map();
+  const mockWechat = http.createServer((req, res) => {
+    let raw = '';
+    req.on('data', (c) => { raw += c; });
+    req.on('end', () => {
+      requests.push({ method: req.method, url: req.url, headers: req.headers, raw });
+      if (req.method === 'POST' && req.url === '/v3/pay/transactions/native') {
+        const body = JSON.parse(raw);
+        const auth = String(req.headers.authorization || '');
+        const params = Object.fromEntries([...auth.matchAll(/(\w+)="([^"]*)"/g)].map((m) => [m[1], m[2]]));
+        const message = `POST\n/v3/pay/transactions/native\n${params.timestamp}\n${params.nonce_str}\n${raw}\n`;
+        const valid = crypto.createVerify('RSA-SHA256').update(message, 'utf8').verify(merchantPublicKey, params.signature, 'base64');
+        assert.equal(valid, true, 'WeChat request signature should verify with merchant public key');
+        assert.equal(params.mchid, mchId);
+        assert.equal(params.serial_no, 'MERCHANT-SERIAL');
+        orderTotals.set(body.out_trade_no, body.amount.total);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ code_url: `weixin://wxpay/bizpayurl?pr=${body.out_trade_no}` }));
+        return;
+      }
+      if (req.method === 'GET' && req.url.startsWith('/v3/pay/transactions/out-trade-no/')) {
+        const outTradeNo = decodeURIComponent(req.url.split('/').pop().split('?')[0]);
+        const total = orderTotals.get(outTradeNo);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          appid: appId,
+          mchid: mchId,
+          out_trade_no: outTradeNo,
+          transaction_id: `TX-${outTradeNo}`,
+          trade_state: 'SUCCESS',
+          success_time: '2026-12-24T12:00:00+08:00',
+          amount: { total, currency: 'CNY' },
+        }));
+        return;
+      }
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ code: 'NOT_FOUND', message: 'not found' }));
+    });
+  });
+  await new Promise((resolve) => mockWechat.listen(0, '127.0.0.1', resolve));
+  const wechatPort = mockWechat.address().port;
+  t.after(() => new Promise((r) => mockWechat.close(() => r())));
+
+  const { base } = await startApp(t);
+  const adminToken = await loginAdmin(base);
+  const saved = await call(base, '/api/admin/settings', {
+    method: 'PUT',
+    token: adminToken,
+    body: {
+      wechatPay: {
+        appId,
+        mchId,
+        apiV3Key,
+        merchantSerialNo: 'MERCHANT-SERIAL',
+        merchantPrivateKey,
+        platformSerialNo: 'PLATFORM-SERIAL',
+        platformPublicKey,
+        notifyUrl: 'https://accounts.test/accounts/api/payments/wechat/notify',
+        apiBase: `http://127.0.0.1:${wechatPort}`,
+      },
+    },
+  });
+  assert.equal(saved.status, 200);
+  assert.equal(saved.data.settings.wechatPayConfigured, true);
+  assert.equal(saved.data.settings.wechatPay.hasApiV3Key, true);
+  assert.equal(saved.data.settings.wechatPay.apiV3Key, '');
+
+  const user = await createAndLoginUser(base, adminToken, 'buyer');
+  const orderRes = await call(base, '/api/orders', {
+    method: 'POST',
+    token: user.token,
+    body: { planId: 'pro', durationId: '7d' },
+  });
+  assert.equal(orderRes.status, 200);
+  const order = orderRes.data.order;
+  assert.equal(order.status, 'pending');
+  assert.equal(order.paymentMethod, 'wechat');
+  assert.match(order.wechatCodeUrl, /^weixin:\/\/wxpay/);
+  assert.equal(requests.length, 1);
+  assert.equal(orderTotals.get(order.id), 2500);
+
+  // Callback: encrypt resource and sign with platform key
+  const resourcePlain = JSON.stringify({
+    appid: appId,
+    mchid: mchId,
+    out_trade_no: order.id,
+    transaction_id: `TX-${order.id}`,
+    trade_state: 'SUCCESS',
+    success_time: '2026-12-24T12:00:00+08:00',
+    amount: { total: order.amountCents, currency: 'CNY' },
+  });
+  const nonce = '123456789012';
+  const aad = 'transaction';
+  const cipher = crypto.createCipheriv('aes-256-gcm', Buffer.from(apiV3Key, 'utf8'), Buffer.from(nonce, 'utf8'));
+  cipher.setAAD(Buffer.from(aad, 'utf8'));
+  const encrypted = Buffer.concat([cipher.update(resourcePlain, 'utf8'), cipher.final(), cipher.getAuthTag()]);
+  const notifyBody = JSON.stringify({
+    id: 'evt-1',
+    event_type: 'TRANSACTION.SUCCESS',
+    resource: {
+      algorithm: 'AEAD_AES_256_GCM',
+      ciphertext: encrypted.toString('base64'),
+      nonce,
+      associated_data: aad,
+    },
+  });
+  const ts = String(Math.floor(Date.now() / 1000));
+  const notifyNonce = 'notify-nonce-123';
+  const notifySignature = crypto.createSign('RSA-SHA256')
+    .update(`${ts}\n${notifyNonce}\n${notifyBody}\n`, 'utf8')
+    .sign(platformPrivateKey, 'base64');
+  const notifyHeaders = {
+    'Content-Type': 'application/json',
+    'Wechatpay-Timestamp': ts,
+    'Wechatpay-Nonce': notifyNonce,
+    'Wechatpay-Signature': notifySignature,
+    'Wechatpay-Serial': 'PLATFORM-SERIAL',
+  };
+  const notify = await call(base, '/api/payments/wechat/notify', { method: 'POST', body: notifyBody, headers: notifyHeaders });
+  assert.equal(notify.status, 200);
+  assert.equal(notify.data.code, 'SUCCESS');
+
+  const me = await call(base, '/api/me', { token: user.token });
+  assert.equal(me.data.entitlement.kind, 'paid');
+  assert.equal(me.data.entitlement.planId, 'pro');
+  assert.ok(me.data.entitlement.capabilities.includes('mcp.invoke'));
+  const firstExpiry = me.data.entitlement.expiresAtSec;
+
+  // Duplicate callback is idempotent and must not extend twice
+  const notifyAgain = await call(base, '/api/payments/wechat/notify', { method: 'POST', body: notifyBody, headers: notifyHeaders });
+  assert.equal(notifyAgain.status, 200);
+  const meAgain = await call(base, '/api/me', { token: user.token });
+  assert.equal(meAgain.data.entitlement.expiresAtSec, firstExpiry);
+
+  // Tampered signature rejected
+  const badNotify = await call(base, '/api/payments/wechat/notify', {
+    method: 'POST',
+    body: notifyBody,
+    headers: { ...notifyHeaders, 'Wechatpay-Signature': 'AAAA' + notifySignature.slice(4) },
+  });
+  assert.equal(badNotify.status, 401);
+  assert.equal(badNotify.data.code, 'FAIL');
+
+  // Sync endpoint queries WeChat and activates a second order
+  const order2Res = await call(base, '/api/orders', {
+    method: 'POST',
+    token: user.token,
+    body: { planId: 'basic', durationId: '1d' },
+  });
+  assert.equal(order2Res.status, 200);
+  const order2 = order2Res.data.order;
+  assert.equal(order2.status, 'pending');
+  const sync = await call(base, `/api/orders/${order2.id}/sync`, { method: 'POST', token: user.token, body: {} });
+  assert.equal(sync.status, 200);
+  assert.equal(sync.data.paid, true);
+  assert.equal(sync.data.order.status, 'paid');
+});
+
+test('MCP gateway proxies with hidden upstream domain/IP and user capability token', async (t) => {
+  const captured = [];
+  const upstream = http.createServer((req, res) => {
+    let raw = '';
+    req.on('data', (c) => { raw += c; });
+    req.on('end', () => {
+      captured.push({ method: req.method, url: req.url, headers: req.headers, raw });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, path: req.url, body: raw }));
+    });
+  });
+  await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+  const upstreamPort = upstream.address().port;
+  t.after(() => new Promise((r) => upstream.close(() => r())));
+
+  const { base, app } = await startApp(t);
+  const adminToken = await loginAdmin(base);
+  const saved = await call(base, '/api/admin/settings', {
+    method: 'PUT',
+    token: adminToken,
+    body: {
+      mcpGateway: {
+        enabled: true,
+        upstreamScheme: 'http',
+        upstreamDomain: 'real-mcp.internal.test',
+        upstreamIp: '127.0.0.1',
+        upstreamPort,
+        upstreamPath: '/ops/mcp',
+        publicUrl: 'https://accounts.example.test/accounts/mcp',
+        keyTtlSec: 0,
+      },
+    },
+  });
+  assert.equal(saved.status, 200);
+  assert.equal(saved.data.settings.mcpGateway.upstreamDomain, 'real-mcp.internal.test');
+  assert.equal(saved.data.settings.mcpGateway.upstreamIp, '127.0.0.1');
+
+  const user = await createAndLoginUser(base, adminToken, 'mcpuser');
+  const keysRes = await call(base, '/api/mcp-keys', { token: user.token });
+  assert.equal(keysRes.status, 200);
+  assert.equal(keysRes.data.gatewayUrl, 'https://accounts.example.test/accounts/mcp');
+  assert.equal(keysRes.data.mcpEnabled, true);
+  assert.equal(keysRes.data.capabilityGranted, true);
+  assert.deepEqual(keysRes.data.keys, []);
+
+  const created = await call(base, '/api/mcp-keys', { method: 'POST', token: user.token, body: { label: 'laptop' } });
+  assert.equal(created.status, 200);
+  assert.match(created.data.key, /^opsmcp_/);
+  assert.equal(created.data.record.label, 'laptop');
+  assert.equal(created.data.mcpConfig.mcpServers['ops-hub'].url, 'https://accounts.example.test/accounts/mcp');
+  assert.ok(!JSON.stringify(created.data).includes('real-mcp.internal.test'), 'real upstream domain must not leak');
+  assert.ok(!JSON.stringify(created.data).includes('127.0.0.1'), 'real upstream IP must not leak');
+  const mcpKey = created.data.key;
+
+  // gateway POST
+  const mcpRes = await call(base, '/mcp', {
+    method: 'POST',
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
+    headers: { Authorization: `Bearer ${mcpKey}`, 'Content-Type': 'application/json' },
+  });
+  assert.equal(mcpRes.status, 200);
+  assert.equal(mcpRes.data.ok, true);
+  assert.equal(captured.length, 1);
+  assert.equal(captured[0].url, '/ops/mcp');
+  assert.match(captured[0].headers.host, /^real-mcp\.internal\.test/);
+  const upstreamAuth = String(captured[0].headers.authorization || '');
+  assert.match(upstreamAuth, /^Bearer /);
+  const upstreamToken = upstreamAuth.slice(7);
+  assert.notEqual(upstreamToken, mcpKey);
+  const claims = verifyCompactToken(upstreamToken, app.keys.publicKey);
+  assert.equal(claims.typ, 'capability');
+  assert.equal(claims.ownerId, user.user.id);
+  assert.ok(claims.capabilities['mcp.invoke']);
+  assert.equal(captured[0].raw.includes(mcpKey), false);
+
+  // query key works for clients without headers
+  const queryRes = await fetch(`${base}/mcp?key=${encodeURIComponent(mcpKey)}`, { method: 'GET' });
+  assert.equal(queryRes.status, 200);
+  assert.equal(captured.length, 2);
+  assert.equal(captured[1].method, 'GET');
+
+  // missing key / revoked key
+  assert.equal((await call(base, '/mcp', { method: 'POST', body: '{}' })).status, 401);
+  const list = await call(base, '/api/mcp-keys', { token: user.token });
+  assert.equal(list.data.keys.length, 1);
+  assert.equal(list.data.keys[0].label, 'laptop');
+  const revoke = await call(base, `/api/mcp-keys/${created.data.record.id}/revoke`, { method: 'POST', token: user.token, body: {} });
+  assert.equal(revoke.status, 200);
+  assert.equal(revoke.data.record.active, false);
+  assert.equal((await call(base, '/mcp', { method: 'POST', body: '{}', headers: { Authorization: `Bearer ${mcpKey}` } })).status, 401);
+
+  // expired key
+  const created2 = await call(base, '/api/mcp-keys', { method: 'POST', token: user.token, body: {} });
+  assert.equal(created2.status, 200);
+  app.store.state.mcpKeys[created2.data.record.id].expiresAt = Math.floor(Date.now() / 1000) - 1;
+  const expiredRes = await call(base, '/mcp', {
+    method: 'POST',
+    body: '{}',
+    headers: { Authorization: `Bearer ${created2.data.key}` },
+  });
+  assert.equal(expiredRes.status, 401);
+  assert.equal(expiredRes.data.code, 'MCP_KEY_EXPIRED');
+});
+
+test('MCP gateway disabled responds 503', async (t) => {
+  const { base } = await startApp(t);
+  const res = await call(base, '/mcp', { method: 'POST', body: '{}', headers: { Authorization: 'Bearer whatever' } });
+  assert.equal(res.status, 401); // invalid key first
+  const adminToken = await loginAdmin(base);
+  const user = await createAndLoginUser(base, adminToken, 'nouser');
+  const keyRes = await call(base, '/api/mcp-keys', { method: 'POST', token: user.token, body: {} });
+  assert.equal(keyRes.status, 200);
+  const res2 = await call(base, '/mcp', { method: 'POST', body: '{}', headers: { Authorization: `Bearer ${keyRes.data.key}` } });
+  assert.equal(res2.status, 503);
+});
