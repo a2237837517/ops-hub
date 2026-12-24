@@ -310,7 +310,8 @@ test('WeChat Pay native order creation, signed callback activation, sync and ide
   const wechatPort = mockWechat.address().port;
   t.after(() => new Promise((r) => mockWechat.close(() => r())));
 
-  const { base } = await startApp(t);
+  const started = await startApp(t);
+  const { base } = started;
   const adminToken = await loginAdmin(base);
   const saved = await call(base, '/api/admin/settings', {
     method: 'PUT',
@@ -347,6 +348,30 @@ test('WeChat Pay native order creation, signed callback activation, sync and ide
   assert.match(order.wechatCodeUrl, /^weixin:\/\/wxpay/);
   assert.equal(requests.length, 1);
   assert.equal(orderTotals.get(order.id), 2500);
+
+  // Repeated click on the same subscription reuses pending order and does not create another WeChat prepay
+  const repeatRes = await call(base, '/api/orders', {
+    method: 'POST',
+    token: user.token,
+    body: { planId: 'pro', durationId: '7d' },
+  });
+  assert.equal(repeatRes.status, 200);
+  assert.equal(repeatRes.data.reused, true);
+  assert.equal(repeatRes.data.order.id, order.id);
+  assert.equal(repeatRes.data.order.wechatCodeUrl, order.wechatCodeUrl);
+  assert.equal(requests.length, 1);
+
+  // Concurrent clicks share the same in-flight prepay and return the same order
+  const buyerUser = started.app.service.findUserByUsername('buyer');
+  const requestsBeforeConcurrent = requests.length;
+  const [c1, c2] = await Promise.all([
+    started.app.service.createOrder(buyerUser, 'pro', '5d'),
+    started.app.service.createOrder(buyerUser, 'pro', '5d'),
+  ]);
+  assert.equal(c1.order.id, c2.order.id);
+  assert.equal(c2.reused, true);
+  assert.ok(c1.order.wechatCodeUrl);
+  assert.equal(requests.length, requestsBeforeConcurrent + 1);
 
   // Callback: encrypt resource and sign with platform key
   const resourcePlain = JSON.stringify({
@@ -423,6 +448,73 @@ test('WeChat Pay native order creation, signed callback activation, sync and ide
   assert.equal(sync.status, 200);
   assert.equal(sync.data.paid, true);
   assert.equal(sync.data.order.status, 'paid');
+
+  // Expired QR order is auto-cancelled and replaced, never left as a duplicate pending order
+  const order3Res = await call(base, '/api/orders', {
+    method: 'POST',
+    token: user.token,
+    body: { planId: 'pro', durationId: '7d' },
+  });
+  assert.equal(order3Res.status, 200);
+  const order3 = order3Res.data.order;
+  started.app.store.state.orders[order3.id].wechatPrepayAt = new Date(Date.now() - 3 * 60 * 60 * 1000).toISOString();
+  const order4Res = await call(base, '/api/orders', {
+    method: 'POST',
+    token: user.token,
+    body: { planId: 'pro', durationId: '7d' },
+  });
+  assert.equal(order4Res.status, 200);
+  assert.equal(order4Res.data.reused, false);
+  assert.notEqual(order4Res.data.order.id, order3.id);
+  const oldOrderRes = await call(base, `/api/orders/${order3.id}`, { token: user.token });
+  assert.equal(oldOrderRes.data.order.status, 'cancelled');
+});
+
+test('repeated paid subscription clicks reuse pending order instead of creating duplicates', async (t) => {
+  const { app, base } = await startApp(t);
+  const adminToken = await loginAdmin(base);
+  const user = await createAndLoginUser(base, adminToken, 'clicker');
+  const body = { planId: 'pro', durationId: '7d' };
+
+  const first = await call(base, '/api/orders', { method: 'POST', token: user.token, body });
+  assert.equal(first.status, 200);
+  assert.equal(first.data.reused, false);
+  const firstId = first.data.order.id;
+
+  // Simulate a legacy duplicate pending order created before the dedupe fix
+  const legacyDup = {
+    ...app.store.state.orders[firstId],
+    id: 'ord_legacy_dup',
+    createdAt: new Date(Date.parse(first.data.order.createdAt) - 60000).toISOString(),
+  };
+  app.store.state.orders[legacyDup.id] = legacyDup;
+
+  const again = await call(base, '/api/orders', { method: 'POST', token: user.token, body });
+  assert.equal(again.status, 200);
+  assert.equal(again.data.reused, true);
+  assert.equal(again.data.order.id, firstId);
+  assert.match(again.data.message, /已有/);
+  const legacyAfter = await call(base, `/api/orders/${legacyDup.id}`, { token: user.token });
+  assert.equal(legacyAfter.data.order.status, 'cancelled');
+
+  let list = await call(base, '/api/orders', { token: user.token });
+  assert.equal(list.data.orders.filter((item) => item.status === 'pending').length, 1);
+
+  const other = await call(base, '/api/orders', {
+    method: 'POST',
+    token: user.token,
+    body: { planId: 'pro', durationId: '1d' },
+  });
+  assert.equal(other.status, 200);
+  assert.equal(other.data.reused, false);
+  assert.notEqual(other.data.order.id, firstId);
+
+  const pay = await call(base, `/api/admin/orders/${firstId}/pay`, { method: 'POST', token: adminToken, body: {} });
+  assert.equal(pay.status, 200);
+  const afterPay = await call(base, '/api/orders', { method: 'POST', token: user.token, body });
+  assert.equal(afterPay.status, 200);
+  assert.equal(afterPay.data.reused, false);
+  assert.notEqual(afterPay.data.order.id, firstId);
 });
 
 test('MCP gateway proxies with hidden upstream domain/IP and user capability token', async (t) => {

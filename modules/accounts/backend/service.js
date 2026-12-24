@@ -22,6 +22,7 @@ import {
 } from './security.js';
 
 const DAY = 24 * 60 * 60;
+const WECHAT_PREPAY_REUSE_MS = 110 * 60 * 1000;
 const CATALOG_IDS = CATALOG.map((item) => item.id);
 
 function nowSec() {
@@ -954,6 +955,68 @@ export class AccountsService {
     const wechatCfg = this.state.settings.wechatPay || {};
     const requested = String(options.paymentMethod || 'auto');
     const useWechat = isWechatPayConfigured(wechatCfg) && requested !== 'manual' && amountCents > 0;
+    const targetMethod = useWechat ? 'wechat' : 'manual';
+    const nowMs = Date.now();
+
+    // 同一用户、同一套餐/时长/金额仅保留一个待支付订单：重复点击“订阅”复用已有订单，
+    // 避免产生多笔待支付订单和重复拉起微信预支付。
+    const samePending = Object.values(this.state.orders)
+      .filter((item) =>
+        item.userId === user.id &&
+        item.status === 'pending' &&
+        item.planId === plan.id &&
+        item.durationId === duration.id &&
+        Number(item.amountCents) === amountCents
+      )
+      .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
+    const cancelPending = (existing, reason, note) => {
+      existing.status = 'cancelled';
+      existing.cancelledAt = nowIso();
+      existing.cancelledBy = null;
+      existing.cancelReason = reason;
+      if (!existing.note) existing.note = note;
+      this.store.save();
+      this.store.audit('order.auto_cancel', { orderId: existing.id, userId: user.id, reason });
+    };
+    let chosen = null;
+    for (const existing of samePending) {
+      const isWechatOrder = existing.paymentMethod === 'wechat' || Boolean(existing.wechatCodeUrl);
+      const methodMatches = targetMethod === 'manual' ? !isWechatOrder : isWechatOrder;
+      if (!methodMatches) {
+        // 支付方式已变化（例如刚启用/停用微信支付）：关闭旧的待支付单，避免重复支付。
+        cancelPending(existing, '支付方式变更，系统自动关闭', '支付方式变更，系统自动关闭并重新下单');
+        continue;
+      }
+      if (chosen) {
+        // 历史遗留的重复待支付订单：只保留最新一笔可用订单，其余自动关闭。
+        cancelPending(existing, '重复待支付订单，系统自动关闭', '重复待支付订单，系统自动关闭');
+        continue;
+      }
+      if (targetMethod === 'manual') {
+        chosen = existing;
+        continue;
+      }
+      const prepayAt = existing.wechatPrepayAt ? new Date(existing.wechatPrepayAt).getTime() : 0;
+      if (existing.wechatCodeUrl && prepayAt && nowMs - prepayAt < WECHAT_PREPAY_REUSE_MS) {
+        chosen = existing;
+        continue;
+      }
+      // 微信预支付正在创建中：等待同一笔预支付完成，复用同一个支付码。
+      if (!existing.wechatCodeUrl && this._wechatPrepayPromises?.has(existing.id)) {
+        try {
+          await this._wechatPrepayPromises.get(existing.id);
+        } catch {
+          // 预支付失败时原请求已把订单标记为 failed，继续按无待支付订单处理。
+        }
+        const latest = this.state.orders[existing.id];
+        if (latest && latest.status === 'pending' && latest.wechatCodeUrl) chosen = latest;
+        continue;
+      }
+      // 支付码已过期或预支付中断：先关闭旧单，再创建新订单。
+      cancelPending(existing, '支付码过期或失效，系统自动关闭', '支付码过期或失效，系统自动关闭并重新下单');
+    }
+    if (chosen) return { order: chosen, reused: true };
+
     const order = {
       id: randomId('ord'),
       userId: user.id,
@@ -981,29 +1044,38 @@ export class AccountsService {
     this.store.save();
     this.store.audit('order.create', { orderId: order.id, userId: user.id, planId, durationId, amountCents, paymentMethod: order.paymentMethod });
     if (useWechat) {
+      if (!this._wechatPrepayPromises) this._wechatPrepayPromises = new Map();
+      const prepayPromise = (async () => {
+        try {
+          const prepay = await createWechatNativeOrder(wechatCfg, {
+            outTradeNo: order.id,
+            description: `${plan.name} ${duration.label}`,
+            amountCents,
+          });
+          order.wechatCodeUrl = prepay.codeUrl;
+          order.wechatPrepayAt = nowIso();
+          order.paymentMethod = 'wechat';
+          order.paymentError = null;
+          this.store.save();
+          this.store.audit('order.wechat.prepay', { orderId: order.id, userId: user.id, amountCents });
+        } catch (error) {
+          order.status = 'failed';
+          order.paymentError = error.message;
+          this.store.save();
+          this.store.audit('order.wechat.failed', { orderId: order.id, userId: user.id, error: error.message });
+          throw apiError(502, error.message || '微信支付下单失败', 'WECHAT_CREATE_FAILED', { orderId: order.id });
+        }
+      })();
+      this._wechatPrepayPromises.set(order.id, prepayPromise);
       try {
-        const prepay = await createWechatNativeOrder(wechatCfg, {
-          outTradeNo: order.id,
-          description: `${plan.name} ${duration.label}`,
-          amountCents,
-        });
-        order.wechatCodeUrl = prepay.codeUrl;
-        order.wechatPrepayAt = nowIso();
-        order.paymentMethod = 'wechat';
-        order.paymentError = null;
-        this.store.save();
-        this.store.audit('order.wechat.prepay', { orderId: order.id, userId: user.id, amountCents });
-      } catch (error) {
-        order.status = 'failed';
-        order.paymentError = error.message;
-        this.store.save();
-        this.store.audit('order.wechat.failed', { orderId: order.id, userId: user.id, error: error.message });
-        throw apiError(502, error.message || '微信支付下单失败', 'WECHAT_CREATE_FAILED', { orderId: order.id });
+        await prepayPromise;
+      } finally {
+        this._wechatPrepayPromises.delete(order.id);
       }
     } else if (amountCents === 0) {
       this._applyOrderPaid(order, { actorId: null, actorType: 'system', paymentMethod: 'free', note: '免费套餐自动开通' });
     }
-    return this.state.orders[order.id];
+    return { order: this.state.orders[order.id], reused: false };
   }
 
   listOrdersForUser(user) {

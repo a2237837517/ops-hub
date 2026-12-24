@@ -444,13 +444,18 @@ export function createAccountsServer({ config, logger = console }) {
     const auth = requireAuth(req, res);
     if (!auth) return { handled: true };
     const body = await readJson(req);
-    const order = await service.createOrder(auth.user, body.planId, body.durationId, {
+    const { order, reused } = await service.createOrder(auth.user, body.planId, body.durationId, {
       paymentMethod: body.paymentMethod,
     });
-    let message = '订单已创建，待管理员确认收款后开通；也可以使用兑换码立即开通。';
-    if (order.status === 'paid') message = '免费套餐已自动开通。';
-    else if (order.paymentMethod === 'wechat' && order.wechatCodeUrl) message = '请使用微信扫描二维码完成支付，支付成功后自动开通。';
-    return { success: true, order: service.publicOrder(order), message };
+    let message = reused
+      ? '已有相同套餐的待支付订单，已继续使用该订单。'
+      : '订单已创建，待管理员确认收款后开通；也可以使用兑换码立即开通。';
+    if (reused && order.status === 'pending' && order.paymentMethod === 'wechat' && order.wechatCodeUrl) {
+      message = '已有相同套餐的待支付订单，请继续扫码支付。';
+    }
+    if (!reused && order.status === 'paid') message = '免费套餐已自动开通。';
+    else if (!reused && order.paymentMethod === 'wechat' && order.wechatCodeUrl) message = '请使用微信扫描二维码完成支付，支付成功后自动开通。';
+    return { success: true, order: service.publicOrder(order), message, reused };
   });
 
   route('GET', /^\/api\/orders\/([^/]+)$/, async (req, res, match) => {
