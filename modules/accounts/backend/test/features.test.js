@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
@@ -694,4 +695,96 @@ test('admin grant, order payment and redemption all produce visible subscription
   assert.equal(adminRecords.data.records[0].username, 'recorder');
   const forbidden = await call(base, '/api/admin/subscription-records', { token: user.token });
   assert.equal(forbidden.status, 403);
+});
+
+
+test('user-bound agent package embeds signed owner config and downloads privately', async (t) => {
+  const downloadsRoot = path.resolve(import.meta.dirname, '../../../../public/downloads');
+  const sourceRequests = [];
+  const sourceServer = http.createServer((req, res) => {
+    const name = path.basename(decodeURIComponent(req.url.split('?')[0]));
+    sourceRequests.push(name);
+    const file = path.join(downloadsRoot, name);
+    if (!fs.existsSync(file)) {
+      res.writeHead(404);
+      res.end('not found');
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'application/octet-stream' });
+    res.end(fs.readFileSync(file));
+  });
+  await new Promise((resolve) => sourceServer.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => sourceServer.close(resolve)));
+  const sourcePort = sourceServer.address().port;
+
+  const started = await startApp(t, {
+    core: {
+      agentUrl: 'wss://example.test/agent',
+      opsUiUrl: 'https://example.test/ops/',
+      downloadsUrl: `http://127.0.0.1:${sourcePort}/downloads/`,
+      packageSourceDir: '',
+    },
+  });
+  const { base } = started;
+  const adminToken = await loginAdmin(base);
+  const user = await createAndLoginUser(base, adminToken, 'installer');
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ops-pkg-'));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+  // Linux tar.gz package with embedded config.json
+  const linuxRes = await call(base, '/api/agent-package', {
+    method: 'POST',
+    token: user.token,
+    body: { os: 'linux', arch: 'amd64' },
+  });
+  assert.equal(linuxRes.status, 200, JSON.stringify(linuxRes.data));
+  const linuxPkg = linuxRes.data.package;
+  assert.equal(linuxPkg.os, 'linux');
+  assert.equal(linuxPkg.arch, 'amd64');
+  assert.match(linuxPkg.filename, /ops-agent-linux-amd64-configured\.tar\.gz$/);
+  assert.match(linuxPkg.downloadPath, /^api\/downloads\/private\/[A-Za-z0-9_-]+\//);
+  assert.equal(linuxPkg.ownerId, user.user.id);
+  const linuxDl = await fetch(`${base}/${linuxPkg.downloadPath}`);
+  assert.equal(linuxDl.status, 200);
+  assert.match(linuxDl.headers.get('content-disposition') || '', /attachment/);
+  const linuxFile = path.join(tmpDir, linuxPkg.filename);
+  fs.writeFileSync(linuxFile, Buffer.from(await linuxDl.arrayBuffer()));
+  const linuxConfig = JSON.parse(execFileSync('tar', ['-xOzf', linuxFile, 'ops-agent-linux-amd64/config.json'], { encoding: 'utf8' }));
+  assert.equal(linuxConfig.server, 'wss://example.test/agent');
+  assert.equal(linuxConfig.name, 'installer');
+  assert.deepEqual(linuxConfig.tags, ['user:installer']);
+  const linuxClaims = verifyCompactToken(linuxConfig.enrollmentToken, started.app.keys.publicKey);
+  assert.equal(linuxClaims.typ, 'enrollment');
+  assert.equal(linuxClaims.ownerId, user.user.id);
+  assert.equal(linuxClaims.sub, user.user.id);
+  assert.ok(linuxClaims.jti);
+
+  // Windows zip package also carries config.json
+  const winRes = await call(base, '/api/agent-package', {
+    method: 'POST',
+    token: user.token,
+    body: { os: 'windows', arch: 'amd64' },
+  });
+  assert.equal(winRes.status, 200, JSON.stringify(winRes.data));
+  const winPkg = winRes.data.package;
+  assert.match(winPkg.filename, /ops-agent-windows-amd64-configured\.zip$/);
+  const winDl = await fetch(`${base}/${winPkg.downloadPath}`);
+  assert.equal(winDl.status, 200);
+  const winFile = path.join(tmpDir, winPkg.filename);
+  fs.writeFileSync(winFile, Buffer.from(await winDl.arrayBuffer()));
+  const winConfig = JSON.parse(execFileSync('unzip', ['-p', winFile, 'config.json'], { encoding: 'utf8' }));
+  const winClaims = verifyCompactToken(winConfig.enrollmentToken, started.app.keys.publicKey);
+  assert.equal(winClaims.ownerId, user.user.id);
+  assert.notEqual(winConfig.enrollmentToken, linuxConfig.enrollmentToken);
+
+  // Source packages are downloaded once and cached
+  assert.equal(sourceRequests.filter((name) => name === 'ops-agent-linux-amd64.tar.gz').length, 1);
+  assert.equal(sourceRequests.filter((name) => name === 'ops-agent-windows-amd64.zip').length, 1);
+
+  // Invalid / expired token links return 404
+  const bad = await fetch(`${base}/api/downloads/private/invalid-token-123456/foo.tar.gz`);
+  assert.equal(bad.status, 404);
+  const loggedOut = await call(base, '/api/agent-package', { method: 'POST', body: { os: 'linux', arch: 'amd64' } });
+  assert.equal(loggedOut.status, 401);
 });

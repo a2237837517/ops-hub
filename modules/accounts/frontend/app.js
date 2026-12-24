@@ -367,10 +367,15 @@ function renderOverview() {
 
     <div class="card">
       <h3>运维访问与客户端安装</h3>
-      <p class="card-sub">使用短期访问凭证进入 Ops Hub；客户端通过一次性注册凭证绑定到当前账号，别人看不到你的客户端。</p>
+      <p class="card-sub">使用短期访问凭证进入 Ops Hub；下载已绑定当前账号的专属安装包，解压后直接运行安装脚本即可，别人看不到你的客户端。</p>
       <div class="actions-row">
         <button class="btn primary" data-action="get-token">获取运维访问凭证</button>
-        <button class="btn" data-action="get-enroll">生成客户端注册配置</button>
+      </div>
+      <div class="card-sub" style="margin:14px 0 8px">客户端安装包（已写入当前账号的注册配置，每台机器下载一次）：</div>
+      <div class="actions-row">
+        <button class="btn primary" data-action="download-agent-package" data-os="windows" data-arch="amd64">下载 Windows 专属安装包</button>
+        <button class="btn primary" data-action="download-agent-package" data-os="linux" data-arch="amd64">下载 Linux 专属安装包</button>
+        <button class="btn" data-action="get-enroll">手动生成注册配置 JSON</button>
       </div>
       ${state.tokenData ? `
         <div class="copy-box">
@@ -496,7 +501,8 @@ function renderSubscription() {
 
     <div class="card">
       <h3>套餐与订阅</h3>
-      <p class="card-sub">${state.authConfig.wechatPayConfigured ? '已接入微信支付：选择套餐后扫码支付，成功后自动开通/顺延。' : '当前未配置微信支付：创建订单后由管理员确认收款开通；也可以使用兑换码立即开通。'}</p>
+      <p class="card-sub">${state.authConfig.wechatPayConfigured ? '已接入微信支付：选择套餐后弹出支付二维码，扫码支付成功后自动开通/顺延。' : (state.user?.role === 'admin' ? '当前未配置微信支付：下单后进入「订单管理」点「标记已支付」即可开通；在「系统设置 → 微信支付」填好商户参数后会自动启用扫码支付。' : '当前未配置微信支付：创建订单后请联系管理员确认收款并开通；也可以使用兑换码立即开通。')}</p>
+      ${(!state.authConfig.wechatPayConfigured && state.user?.role === 'admin') ? '<div class="actions-row" style="margin-bottom:12px"><button class="btn small" data-tab="admin-settings">去配置微信支付</button></div>' : ''}
       <div class="form-row" style="margin-bottom:12px">
         <div class="field" style="flex:1;min-width:240px">
           <label>兑换码</label>
@@ -532,9 +538,10 @@ function renderSubscription() {
 }
 
 function renderOrders() {
+  const wechatReady = Boolean(state.authConfig.wechatPayConfigured);
   return `
     <div class="page-head">
-      <div><h2>我的订单</h2><p>微信支付订单支付成功后自动开通；待支付订单也可以联系平台管理员确认收款。</p></div>
+      <div><h2>我的订单</h2><p>${wechatReady ? '微信支付订单可打开支付码继续支付，支付成功后自动开通/顺延。' : '当前未配置微信支付：下单后请联系平台管理员确认收款，管理员在「订单管理」标记已支付后自动开通。'}</p></div>
       <button class="btn" data-action="reload">刷新</button>
     </div>
     <div class="card table-wrap">
@@ -558,6 +565,7 @@ function renderOrders() {
                 <td>
                   ${order.status === 'pending' && order.wechatCodeUrl ? `<button class="btn small primary" data-show-wechat-order="${esc(order.id)}">打开支付码</button>` : ''}
                   ${order.status === 'pending' && order.paymentMethod === 'wechat' && !order.wechatCodeUrl ? `<button class="btn small" data-sync-order="${esc(order.id)}">刷新状态</button>` : ''}
+                  ${order.status === 'pending' && order.paymentMethod !== 'wechat' && !order.wechatCodeUrl ? '<span class="muted small">等待管理员确认收款</span>' : ''}
                   ${order.status === 'failed' ? '<span class="muted small">下单失败</span>' : ''}
                 </td>
               </tr>
@@ -1370,6 +1378,34 @@ $('#app').addEventListener('click', async (event) => {
   }
   if (action === 'reload') {
     await reloadCurrent();
+    return;
+  }
+  if (action === 'download-agent-package') {
+    const btn = event.target.closest('[data-action="download-agent-package"]');
+    if (!btn || btn.disabled) return;
+    const oldText = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = '正在生成安装包...';
+    try {
+      const data = await api('agent-package', {
+        method: 'POST',
+        body: { os: btn.dataset.os, arch: btn.dataset.arch },
+      });
+      const pkg = data.package;
+      const downloadUrl = new URL(pkg.downloadPath, location.href).href;
+      const a = document.createElement('a');
+      a.href = downloadUrl;
+      a.download = pkg.filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      toast('已生成绑定当前账号的专属安装包，正在下载；解压后直接运行安装脚本即可');
+    } catch (error) {
+      toast(error.message, 'error');
+    } finally {
+      btn.disabled = false;
+      btn.textContent = oldText;
+    }
     return;
   }
   if (action === 'get-token') {

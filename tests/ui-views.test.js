@@ -85,3 +85,13 @@ test('账号中心概览与订阅分为两个独立页面', () => {
   assert.match(subscription, /id="redeem-code"/);
   assert.match(subscription, /data-buy-plan/);
 });
+
+test('账号中心提供带当前账号配置的专属客户端安装包下载入口', () => {
+  const accounts = fs.readFileSync(path.join(ROOT, 'modules', 'accounts', 'frontend', 'app.js'), 'utf8');
+  assert.match(accounts, /data-action="download-agent-package" data-os="windows" data-arch="amd64"/);
+  assert.match(accounts, /data-action="download-agent-package" data-os="linux" data-arch="amd64"/);
+  assert.match(accounts, /api\('agent-package',/);
+  const server = fs.readFileSync(path.join(ROOT, 'modules', 'accounts', 'backend', 'server.js'), 'utf8');
+  assert.ok(server.includes('agent-package'));
+  assert.ok(server.includes('downloads\\/private'));
+});

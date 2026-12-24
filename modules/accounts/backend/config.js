@@ -66,6 +66,7 @@ const DEFAULTS = {
     agentUrl: 'wss://mcp.example.com/agent',
     opsUiUrl: 'https://mcp.example.com/ops/',
     downloadsUrl: 'https://mcp.example.com/downloads/',
+    packageSourceDir: '',
   },
   bootstrapAdmin: {
     username: 'admin',

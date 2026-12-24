@@ -9,6 +9,7 @@ import { AccountsService } from './service.js';
 import { loadOrCreateKeys } from './security.js';
 import { sendMail, isEmailConfigured } from './mailer.js';
 import { isWechatPayConfigured } from './wechat-pay.js';
+import { createUserAgentPackage, privateAgentPackageFile } from './agent-package.js';
 
 const COOKIE_NAME = 'ops_accounts_session';
 const MIME = {
@@ -352,6 +353,50 @@ export function createAccountsServer({ config, logger = console }) {
       launchUrl = `${config.core.opsUiUrl}?token=${encodeURIComponent(issued.token)}`;
     }
     return { success: true, ...issued, opsUiUrl: config.core.opsUiUrl, launchUrl };
+  });
+
+  route('POST', /^\/api\/agent-package$/, async (req, res) => {
+    const auth = requireAuth(req, res);
+    if (!auth) return { handled: true };
+    const body = await readJson(req);
+    const issued = service.issueEnrollmentToken(auth.user);
+    const pkg = await createUserAgentPackage(config, {
+      user: auth.user,
+      issued,
+      os: body.os,
+      arch: body.arch,
+      logger,
+    });
+    store.audit('agent_package.create', {
+      userId: auth.user.id,
+      os: pkg.os,
+      arch: pkg.arch,
+      filename: pkg.filename,
+      sha256: pkg.sha256,
+    });
+    return { success: true, package: pkg };
+  });
+
+  route('GET', /^\/api\/downloads\/private\/([^/]+)\/([^/]+)$/, async (req, res, match) => {
+    const token = decodeURIComponent(match[1]);
+    const filename = decodeURIComponent(match[2]);
+    const found = privateAgentPackageFile(config, token, filename);
+    if (!found) {
+      sendJson(res, 404, { success: false, message: '下载链接不存在或已过期' });
+      return { handled: true };
+    }
+    const stat = fs.statSync(found.file);
+    res.statusCode = 200;
+    res.setHeader('Content-Type', found.ext === 'zip' ? 'application/zip' : 'application/gzip');
+    res.setHeader('Content-Disposition', `attachment; filename="${found.meta.filename.replace(/[^A-Za-z0-9._-]/g, '_')}"`);
+    res.setHeader('Content-Length', stat.size);
+    res.setHeader('Cache-Control', 'no-store');
+    if (req.method === 'HEAD') {
+      res.end();
+      return { handled: true };
+    }
+    fs.createReadStream(found.file).pipe(res);
+    return { handled: true };
   });
 
   route('POST', /^\/api\/enrollment-token$/, async (req, res) => {
