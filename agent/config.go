@@ -14,7 +14,7 @@ import (
 	"time"
 )
 
-const Version = "0.1.31"
+const Version = "0.1.32"
 
 type Config struct {
 	Server               string   `json:"server"`

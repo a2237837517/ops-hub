@@ -1,7 +1,17 @@
 # Agent ↔ Hub 协议
 
-传输：WebSocket over TLS（`wss://ops.example.com/agent`），JSON 文本帧。  
-大块数据（命令输出、文件块）用 base64 放在 JSON 里；单块默认 256KB，避免内存暴涨。
+传输：WebSocket over TLS（`wss://ops.example.com/agent`）。控制消息用 JSON 文本帧；大块命令输出/文件块在双方都声明 `binaryChunks` 能力时使用二进制帧，旧 Agent 走 JSON + base64 兼容路径。单块默认 1MB。
+
+二进制帧格式：
+
+```text
+[magic=0x4f][kind=1字节][headerLen=4字节大端][header JSON][原始数据]
+kind 1 = exec.chunk (header: jobId, offset, endOffset, seq, stream, truncated)
+kind 2 = file.upload.chunk (hub -> agent, header: transferId, offset)
+kind 3 = file.download.chunk (agent -> hub, header: transferId, offset)
+```
+
+隧道流帧首字节仍是 1~5，用 `0x4f` 与新二进制帧区分。
 
 ## 认证与注册
 
@@ -65,8 +75,17 @@ Agent → Hub：
 
 | method | params | 说明 |
 |---|---|---|
-| `client.info` | `{include?:["disks","network","cpu","users"]}` | 主机信息 |
+| `client.info` | `{include?:["disks","network","cpu","users","caps"]}` | 主机信息 |
+| `client.shell_caps` | `{}` | shell 能力（缓存，含 shells/preferred/elevated/features） |
 | `client.stats` | `{}` | 实时 CPU/内存/磁盘/负载 |
+| `sys.wait` | `{type, target, timeoutMs, intervalMs}` | 原生等待 file/process/port |
+| `sys.processes` | `{filter?, limit?}` | 原生进程列表 |
+| `sys.ports` | `{port?, listeningOnly?, limit?}` | 原生端口/连接列表 |
+| `sys.services` | `{filter?, limit?}` | 系统服务列表 |
+| `sys.service` | `{name, action}` | start/stop/restart 服务 |
+| `shell.session.open` | `{shell?, cwd?}` | 打开持久 shell 会话 |
+| `shell.session.list` | `{}` | 列出会话 |
+| `shell.session.close` | `{sessionId}` | 关闭会话 |
 | `file.read` | `{path,offset,maxBytes,encoding}` | 分页读文本 |
 | `file.tail` | `{path,lines,cursor,encoding}` | 滚动日志 |
 | `file.search` | `{path,pattern,regex,caseSensitive,before,after,maxMatches,encoding}` | 搜索 |
@@ -83,10 +102,13 @@ Hub → Agent：
   "type": "exec.start",
   "jobId": "job_xxx",
   "command": "echo hello",
-  "shell": "bash",
+  "shell": "auto",
   "cwd": "/tmp",
   "env": { "FOO": "bar" },
   "timeoutMs": 3600000,
+  "detached": false,
+  "sessionId": "",
+  "scriptFile": "",
   "maxOutputBytes": 52428800
 }
 ```
@@ -113,6 +135,7 @@ Agent → Hub：
 ```
 
 - `offset` / `endOffset` 是 Agent spool 文件里的字节偏移，包含 13 字节帧头。
+- 双方 `hello` / `hello_ack` 里通过 `features` 数组协商 `binaryChunks`、`detachedJobs`、`scriptFile`、`sys.wait`、`shell.session` 等能力。
 - Hub 回 `exec.chunk.ack {jobId, offset}`。
 - Hub 把输出追加到 `data/jobs/<jobId>.log`，`ops_exec_output` 的 offset 是这个文本文件的字节 offset。
 

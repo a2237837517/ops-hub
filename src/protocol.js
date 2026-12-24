@@ -1,5 +1,58 @@
 export const PROTOCOL_VERSION = 1;
 
+// Agent 能力标记（hello / hello_ack 里交换）。旧 agent 不带 features 时走兼容路径。
+export const FEATURES = {
+  BINARY_CHUNKS: 'binaryChunks',
+  DETACHED_JOBS: 'detachedJobs',
+  SCRIPT_FILE: 'scriptFile',
+  SHELL_AUTO: 'shell.auto',
+  SHELL_PWSH: 'shell.pwsh',
+  SHELL_SESSION: 'shell.session',
+  SYS_WAIT: 'sys.wait',
+  SYS_PROCESSES: 'sys.processes',
+  SYS_PORTS: 'sys.ports',
+  SYS_SERVICES: 'sys.services',
+  SYS_SERVICE_ACTION: 'sys.service.action',
+  JOB_TIMELINE: 'job.timeline',
+};
+
+export const FEATURE_LIST = Object.values(FEATURES);
+
+// 二进制数据帧： [0x4f][kind 1B][headerLen 4B 大端][header JSON][原始数据]
+// 与隧道流帧首字节 1~5 区分，避免冲突。
+export const BINARY_FRAME_MAGIC = 0x4f;
+export const BINARY_KIND = {
+  EXEC_CHUNK: 1,
+  FILE_UPLOAD_CHUNK: 2,
+  FILE_DOWNLOAD_CHUNK: 3,
+};
+
+export function encodeBinaryFrame(kind, header, payload = Buffer.alloc(0)) {
+  const headerBuf = Buffer.from(JSON.stringify(header || {}), 'utf8');
+  const data = Buffer.isBuffer(payload) ? payload : Buffer.from(payload);
+  const frame = Buffer.allocUnsafe(6 + headerBuf.length + data.length);
+  frame[0] = BINARY_FRAME_MAGIC;
+  frame[1] = kind;
+  frame.writeUInt32BE(headerBuf.length, 2);
+  headerBuf.copy(frame, 6);
+  data.copy(frame, 6 + headerBuf.length);
+  return frame;
+}
+
+export function decodeBinaryFrame(buffer) {
+  if (!buffer || buffer.length < 6 || buffer[0] !== BINARY_FRAME_MAGIC) return null;
+  const kind = buffer[1];
+  const headerLen = buffer.readUInt32BE(2);
+  if (4 + 2 + headerLen > buffer.length) return null;
+  let header = {};
+  try {
+    header = JSON.parse(buffer.subarray(6, 6 + headerLen).toString('utf8'));
+  } catch {
+    return null;
+  }
+  return { kind, header, payload: buffer.subarray(6 + headerLen) };
+}
+
 export const MSG = {
   HELLO: 'hello',
   HELLO_ACK: 'hello_ack',

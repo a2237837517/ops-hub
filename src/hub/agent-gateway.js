@@ -1,6 +1,6 @@
 import { EventEmitter } from 'node:events';
 import { WebSocketServer, WebSocket } from 'ws';
-import { MSG, PROTOCOL_VERSION } from '../protocol.js';
+import { MSG, PROTOCOL_VERSION, FEATURE_LIST, BINARY_KIND, decodeBinaryFrame } from '../protocol.js';
 import { hashToken } from '../store.js';
 import { nowIso, randomId, randomToken } from '../utils.js';
 
@@ -20,7 +20,7 @@ export class AgentGateway extends EventEmitter {
     this.wss = new WebSocketServer({
       noServer: true,
       maxPayload: Math.max(16 * 1024 * 1024, Number(config.limits.maxChunkBytes) * 8 || 0),
-      perMessageDeflate: true,
+      perMessageDeflate: false,
     });
 
     httpServer.on('upgrade', (req, socket, head) => {
@@ -61,6 +61,11 @@ export class AgentGateway extends EventEmitter {
           ws.close(4003, 'hello required');
           return;
         }
+        const frame = decodeBinaryFrame(raw);
+        if (frame) {
+          this._onBinaryFrame(ws.clientId, frame);
+          return;
+        }
         this.emit('stream', ws.clientId, raw);
         return;
       }
@@ -84,6 +89,20 @@ export class AgentGateway extends EventEmitter {
     }, 15_000);
     timer.unref?.();
     this.helloTimers.set(ws, timer);
+  }
+
+  _onBinaryFrame(clientId, frame) {
+    const header = frame.header || {};
+    switch (frame.kind) {
+      case BINARY_KIND.EXEC_CHUNK:
+        this.emit(MSG.EXEC_CHUNK, clientId, { ...header, dataBuffer: frame.payload });
+        break;
+      case BINARY_KIND.FILE_DOWNLOAD_CHUNK:
+        this.emit(MSG.FILE_DOWNLOAD_CHUNK, clientId, { ...header, rawData: frame.payload });
+        break;
+      default:
+        this.logger.debug(`未知二进制帧 kind=${frame.kind}`);
+    }
   }
 
   _onMessage(ws, msg) {
@@ -245,6 +264,8 @@ export class AgentGateway extends EventEmitter {
           info: {},
           machineId,
           machineFingerprint,
+          features: Array.isArray(msg.features) ? msg.features.map(String).slice(0, 64) : [],
+          caps: msg.caps && typeof msg.caps === 'object' ? msg.caps : null,
           createdAt: nowIso(),
         };
       }
@@ -295,6 +316,8 @@ export class AgentGateway extends EventEmitter {
       machineId: machineId || agent.machineId || '',
       machineFingerprint: machineFingerprint || agent.machineFingerprint || '',
       tags: Array.isArray(msg.tags) ? msg.tags.map(String).slice(0, 30) : agent.tags || [],
+      features: Array.isArray(msg.features) ? msg.features.map(String).slice(0, 64) : agent.features || [],
+      caps: msg.caps && typeof msg.caps === 'object' ? msg.caps : agent.caps || null,
     });
 
     this._send(ws, {
@@ -303,6 +326,7 @@ export class AgentGateway extends EventEmitter {
       clientId,
       agentToken: issuedToken || undefined,
       heartbeatIntervalSec: this.config.hub.heartbeatIntervalSec,
+      features: FEATURE_LIST,
       serverTime: nowIso(),
     });
 
@@ -397,6 +421,23 @@ export class AgentGateway extends EventEmitter {
     const conn = this.connections.get(clientId);
     if (!conn) return false;
     return this._send(conn.ws, msg);
+  }
+
+  supports(clientId, feature) {
+    const agent = this.store.getAgent(clientId);
+    return Boolean(agent && Array.isArray(agent.features) && agent.features.includes(feature));
+  }
+
+  sendBinary(clientId, data) {
+    const conn = this.connections.get(clientId);
+    if (!conn || conn.ws.readyState !== WebSocket.OPEN) return false;
+    try {
+      conn.ws.send(Buffer.isBuffer(data) ? data : Buffer.from(data), { binary: true });
+      return true;
+    } catch (error) {
+      this.logger.warn('发送二进制消息失败', error.message);
+      return false;
+    }
   }
 
   isOnline(clientId) {

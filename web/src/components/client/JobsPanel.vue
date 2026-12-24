@@ -14,7 +14,7 @@
       :pagination="false"
       row-key="id"
       size="small"
-      :scroll="{ x: 760, y: 460 }"
+      :scroll="{ x: 980, y: 460 }"
     >
       <template #bodyCell="{ column, record }">
         <template v-if="column.key === 'command'">
@@ -22,12 +22,19 @@
         </template>
         <template v-else-if="column.key === 'status'">
           <span :class="`status-${record.status}`">{{ record.status }}</span>
+          <a-tag v-if="record.detached" color="blue" class="mini-tag">脱离</a-tag>
         </template>
         <template v-else-if="column.key === 'exitCode'">
           {{ record.exitCode ?? '-' }}
         </template>
         <template v-else-if="column.key === 'startedAt'">
-          {{ record.startedAt || record.createdAt }}
+          {{ formatTime(record.startedAt || record.createdAt) }}
+        </template>
+        <template v-else-if="column.key === 'duration'">
+          {{ durationText(record) }}
+        </template>
+        <template v-else-if="column.key === 'outputBytes'">
+          {{ formatBytes(record.outputBytes || 0) }}
         </template>
         <template v-else-if="column.key === 'action'">
           <a-button
@@ -52,6 +59,7 @@ import { ref, watch } from 'vue';
 import { ReloadOutlined } from '@ant-design/icons-vue';
 import { App } from 'ant-design-vue';
 import { api } from '../../api/http.js';
+import { formatBytes, formatTime } from '../../utils/format.js';
 
 const props = defineProps({
   clientId: { type: String, required: true },
@@ -64,11 +72,13 @@ const loading = ref(false);
 
 const columns = [
   { title: '任务', dataIndex: 'id', key: 'id', width: 190, ellipsis: true },
-  { title: '命令', dataIndex: 'command', key: 'command', width: 280 },
-  { title: '状态', dataIndex: 'status', key: 'status', width: 110 },
-  { title: '退出码', dataIndex: 'exitCode', key: 'exitCode', width: 80 },
-  { title: '开始', dataIndex: 'startedAt', key: 'startedAt', width: 170 },
-  { title: '操作', key: 'action', width: 90 },
+  { title: '命令', dataIndex: 'command', key: 'command', width: 260 },
+  { title: '状态', dataIndex: 'status', key: 'status', width: 130 },
+  { title: '退出码', dataIndex: 'exitCode', key: 'exitCode', width: 90 },
+  { title: '开始', key: 'startedAt', width: 150 },
+  { title: '耗时', key: 'duration', width: 80 },
+  { title: '输出', key: 'outputBytes', width: 80 },
+  { title: '操作', key: 'action', width: 80 },
 ];
 
 async function load() {
@@ -83,6 +93,16 @@ async function load() {
   } finally {
     loading.value = false;
   }
+}
+
+function durationText(job) {
+  const start = new Date(job.startedAt || job.createdAt).getTime();
+  const end = job.endedAt ? new Date(job.endedAt).getTime() : Date.now();
+  if (!Number.isFinite(start) || !Number.isFinite(end) || end < start) return '-';
+  const ms = end - start;
+  if (ms < 1000) return `${ms}ms`;
+  if (ms < 60_000) return `${(ms / 1000).toFixed(1)}s`;
+  return `${Math.floor(ms / 60_000)}m${Math.round((ms % 60_000) / 1000)}s`;
 }
 
 async function cancelJob(jobId) {
@@ -129,5 +149,11 @@ watch(() => [props.clientId, props.refreshKey], load, { immediate: true });
 .status-disconnected,
 .status-queued {
   color: var(--yellow);
+}
+.mini-tag {
+  margin-left: 4px;
+  font-size: 11px;
+  line-height: 16px;
+  padding: 0 4px;
 }
 </style>

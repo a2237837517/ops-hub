@@ -59,7 +59,7 @@ export class Store {
     this.saveTimer = setTimeout(() => {
       this.saveTimer = null;
       this.flush();
-    }, 80);
+    }, 300);
     this.saveTimer.unref?.();
   }
 

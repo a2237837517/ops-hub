@@ -3,6 +3,7 @@ import {
   DesktopOutlined,
   DownloadOutlined,
   GlobalOutlined,
+  ScheduleOutlined,
   SettingOutlined,
   StopOutlined,
 } from '@ant-design/icons-vue';
@@ -19,6 +20,14 @@ export const modules = [
     order: 10,
     core: true,
     component: defineAsyncComponent(() => import('../views/ClientsView.vue')),
+  },
+  {
+    id: 'tasks',
+    title: '任务中心',
+    path: '/tasks',
+    icon: ScheduleOutlined,
+    order: 15,
+    component: defineAsyncComponent(() => import('../views/TasksView.vue')),
   },
   {
     id: 'proxy',

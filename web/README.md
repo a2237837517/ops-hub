@@ -23,6 +23,7 @@ web/src/
 ├── views/                   # 页面视图
 │   ├── LoginView.vue
 │   ├── ClientsView.vue      # 客户端主从布局（列表 + 详情）
+│   ├── TasksView.vue        # 任务中心（跨客户端任务/实时输出/终止）
 │   ├── ProxyView.vue        # 代理管理
 │   ├── DownloadsView.vue    # 安装包下载
 │   ├── RevokedView.vue      # 封禁管理
@@ -56,6 +57,8 @@ web/src/
 - **客户端切换**：先用列表缓存立即设置 `selectedId/selected`，详情与 `refresh=1` 后台合并；用 `selectSeq` 丢弃过期响应，避免快速连点串台。
 - **弹性布局**：`ClientsView` 内部为「客户端列表 + 客户端详情」，详情页签为终端/文件/任务/系统信息/审计。
 - **确认框与输入框**：纯确认用 `utils/dialog.js` 的 `confirmDialog(modal, ...)`；带输入的弹窗使用 `PromptModal.vue`，不要在 `Modal.confirm` 里用 `Promise.reject` 做校验（Ant Design Vue 会抛未处理 rejection）。
+- **任务输出**：终端用 `EventSource` 订阅 `/api/jobs/:id/stream`（SSE）实时拿增量；断线/旧环境自动回退 `/api/jobs/:id/output` 轮询。
+- **终端选项**：`会话复用` 打开持久 shell 会话（保留 cd/环境变量，走 `/api/clients/:id/shell-session`）；`后台/脱离` 对应 `exec.start.detached`。
 - **Ant 输入事件**：render 函数里给 `a-input` 绑定值更新必须写 `onUpdate:value`（不是 `onUpdate`）。
 
 ## 与后端接口

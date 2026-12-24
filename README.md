@@ -67,7 +67,7 @@ GitHub topics are configured on the repository page. The project is designed to 
 - Command jobs with on-disk spool, incremental output, byte offsets, timeout, cancel, and process-tree termination
 - Chunked file upload/download with SHA-256 and atomic writes; browser uploads above 8MB are split into 8MB parts with retry and resume
 - MCP server over **Streamable HTTP** (and legacy-compatible JSON-RPC behavior)
-- 25 MCP tools covering inventory, command execution, files, logs, search, tunnels, SOCKS5, and upgrades
+- 35 MCP tools covering inventory, command execution, files, logs, search, tunnels, SOCKS5, and upgrades
 - Web admin UI: clients, terminal, files, jobs, audit
 - Client list grouped by customer name (`config.json` → `name`), with per-machine status inside each group
 - Rename clients (Hub display name) and view OS/IP/CPU/memory/disk info
@@ -87,7 +87,7 @@ GitHub topics are configured on the repository page. The project is designed to 
 - Native Windows service (no nssm/Node/Python dependency)
 - Linux systemd installer
 - Host info: OS, CPU, memory, disks, network, users, uptime
-- Command execution: cmd / PowerShell / bash / sh
+- Command execution: auto / cmd / PowerShell / pwsh / bash / sh / zsh
 - stdout/stderr framing and replay after reconnect
 - File read/tail/search/list/stat/write
 - Upload/download with SHA-256
@@ -563,10 +563,15 @@ Optional per-user audit: declare an upstream credential slot so every gateway us
 | `ops_list_clients` | List clients; filter by tag/status/query |
 | `ops_client_info` | OS, CPU, memory, disks, network, users, uptime, agent version; `include:["caps"]` adds shell capabilities (PowerShell version, available/missing cmdlets, elevation) |
 | `ops_client_stats` | Live CPU/memory/disk/load snapshot |
-| `ops_exec` | Execute a command; waits 15s by default, returns `job_id` for long tasks. Supports `cwd`/`env` per call and `outputMode` (`head-tail`/`tail`/`head`) |
+| `ops_exec` | Execute a command; waits 15s by default, returns `job_id` for long tasks. Supports `shell` (`auto`/`cmd`/`powershell`/`pwsh`/`bash`/`sh`/`zsh`), `cwd`/`env`, `detached` (don't wait for inherited pipes) and `sessionId` (persistent shell session) |
 | `ops_exec_batch` | Run up to 50 independent commands in parallel on one client and return all results in one call (replaces N round-trips) |
-| `ops_run_script` | Write a temp script, run it, read output and delete it in one call (replaces write→exec→read→delete) |
-| `ops_wait` | Poll until a port listens / a process exists / a file appears / a job finishes, instead of fixed `Start-Sleep` |
+| `ops_exec_multi` | Run the same command in parallel across multiple clients (up to 50) with per-client results |
+| `ops_run_script` | Write a temp script, run it, read output and delete it in one call; new agents use `scriptFile` directly without `cmd /c powershell` wrapping |
+| `ops_wait` | Wait until a port listens / a process exists / a file appears / a job finishes; new agents use native `sys.wait` RPC with no shell polling |
+| `ops_list_processes` | Native process list/filter (no shell), Agent ≥ 0.1.32 |
+| `ops_list_ports` | Native listening/connection ports with PID and process name, Agent ≥ 0.1.32 |
+| `ops_services` | List system services or start/stop/restart one, Agent ≥ 0.1.32 |
+| `ops_shell_session` | Manage persistent shell sessions (`list`/`open`/`close`); use `sessionId` with `ops_exec` to preserve cwd/env/shell state |
 | `ops_fetch_url` | Client downloads a URL straight to its own disk (no hub relay); optional SHA-256/size check. Requires Agent ≥ 0.1.25 |
 | `ops_exec_output` | Read incremental output by byte offset, or head-tail/tail view |
 | `ops_exec_cancel` | Terminate a job (process tree) |
@@ -582,6 +587,8 @@ Optional per-user audit: declare an upstream credential slot so every gateway us
 | `ops_delete` | Delete a file or directory (`recursive=true` for dirs; protected system paths refused) |
 | `ops_agent_package` | Build preconfigured Agent installers with `config.json` embedded; defaults to all Windows/Linux architectures and returns 24h private URLs |
 | `ops_access_info` | Return admin URL, token-login URL, admin/enrollment tokens, download page and endpoints |
+
+Agent 0.1.32 adds binary output/file frames (`binaryChunks`), UTF-8-safe streaming decoding, larger 1MB transfer chunks with a sliding upload/download window, real-time job output via SSE (`/api/jobs/:id/stream`), and a task center view in the admin UI. Old agents keep the JSON/base64 compatibility path.
 
 Output is intentionally bounded: `ops_exec` returns at most 64KB by default and stores the full log under `data/jobs/`. Long output defaults to **head+tail** (both ends, middle elided) because the interesting lines are usually at the end; use `outputMode:"tail"` for log triage or continue with `ops_exec_output` and `next_offset`.
 

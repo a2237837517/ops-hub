@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { MSG, TRANSFER_STATUS } from '../protocol.js';
+import { MSG, TRANSFER_STATUS, BINARY_KIND, encodeBinaryFrame } from '../protocol.js';
 import {
   clamp,
   isWithin,
@@ -18,6 +18,7 @@ export class FileManager {
     this.logger = logger;
     this.eventWaiters = [];
     this.downloadFds = new Map();
+    this.uploadAcks = new Map(); // transferId -> {items, waiters}
 
     const events = [
       MSG.FILE_UPLOAD_READY,
@@ -35,6 +36,11 @@ export class FileManager {
   }
 
   _onAgentOffline(clientId) {
+    for (const [transferId, queue] of [...this.uploadAcks.entries()]) {
+      if (queue.waiters.length) {
+        this._rejectUploadAcks(transferId, new Error(`客户端已离线: ${clientId}`));
+      }
+    }
     for (let i = this.eventWaiters.length - 1; i >= 0; i -= 1) {
       const waiter = this.eventWaiters[i];
       if (waiter.clientId !== clientId) continue;
@@ -45,6 +51,9 @@ export class FileManager {
   }
 
   _onEvent(event, clientId, msg) {
+    if (event === MSG.FILE_UPLOAD_ACK) {
+      this._handleUploadAck(msg);
+    }
     for (let i = this.eventWaiters.length - 1; i >= 0; i -= 1) {
       const waiter = this.eventWaiters[i];
       if (waiter.transferId !== msg.transferId) continue;
@@ -52,6 +61,7 @@ export class FileManager {
         this.eventWaiters.splice(i, 1);
         clearTimeout(waiter.timer);
         waiter.reject(new Error(msg.message || 'transfer error'));
+        this._rejectUploadAcks(msg.transferId, new Error(msg.message || 'transfer error'));
         continue;
       }
       if (waiter.event !== event) continue;
@@ -72,6 +82,54 @@ export class FileManager {
       }, timeoutMs);
       timer.unref?.();
       this.eventWaiters.push({ transferId, clientId, event, resolve, reject, timer });
+    });
+  }
+
+  _getUploadAckQueue(transferId) {
+    let queue = this.uploadAcks.get(transferId);
+    if (!queue) {
+      queue = { items: [], waiters: [], error: null };
+      this.uploadAcks.set(transferId, queue);
+    }
+    return queue;
+  }
+
+  _handleUploadAck(msg) {
+    const queue = this._getUploadAckQueue(msg.transferId);
+    if (queue.waiters.length) {
+      const waiter = queue.waiters.shift();
+      clearTimeout(waiter.timer);
+      waiter.resolve(msg);
+    } else {
+      queue.items.push(msg);
+    }
+  }
+
+  _rejectUploadAcks(transferId, error) {
+    const queue = this.uploadAcks.get(transferId);
+    if (!queue) return;
+    queue.error = error;
+    while (queue.waiters.length) {
+      const waiter = queue.waiters.shift();
+      clearTimeout(waiter.timer);
+      waiter.reject(error);
+    }
+    this.uploadAcks.delete(transferId);
+  }
+
+  _waitOneUploadAck(transferId, timeoutMs = 300_000) {
+    const queue = this._getUploadAckQueue(transferId);
+    if (queue.items.length) return Promise.resolve(queue.items.shift());
+    if (queue.error) return Promise.reject(queue.error);
+    return new Promise((resolve, reject) => {
+      const waiter = { resolve, reject, timer: null };
+      waiter.timer = setTimeout(() => {
+        const index = queue.waiters.indexOf(waiter);
+        if (index >= 0) queue.waiters.splice(index, 1);
+        reject(new Error('文件上传等待客户端 ack 超时'));
+      }, timeoutMs);
+      waiter.timer.unref?.();
+      queue.waiters.push(waiter);
     });
   }
 
@@ -135,34 +193,55 @@ export class FileManager {
         createDirs,
       });
       await ready;
+      // 必须在发第一个分片前注册 done waiter：客户端完成很快时 done 可能紧跟最后一个 ack 到达。
+      const donePromise = this._wait(transferId, MSG.FILE_UPLOAD_DONE, 120_000);
 
-      const chunkSize = this.config.limits.maxChunkBytes;
+      const chunkSize = Math.max(16 * 1024, Number(this.config.limits.maxChunkBytes) || 1024 * 1024);
+      const binary = this.gateway.supports(clientId, 'binaryChunks');
+      const uploadWindow = 8;
       const fd = fs.openSync(local, 'r');
       try {
         let offset = 0;
-        while (offset < stat.size) {
-          const len = Math.min(chunkSize, stat.size - offset);
-          const buf = Buffer.alloc(len);
-          const read = fs.readSync(fd, buf, 0, len, offset);
-          if (read <= 0) break;
-          const data = buf.subarray(0, read);
-          const sent = this.gateway.send(clientId, {
-            type: MSG.FILE_UPLOAD_CHUNK,
-            transferId,
-            offset,
-            data: data.toString('base64'),
-          });
-          if (!sent) throw new Error('客户端已断开');
-          const ack = await this._wait(transferId, MSG.FILE_UPLOAD_ACK, 300_000);
-          offset = Number(ack.received ?? offset + read);
-          this.store.updateTransfer(transferId, { offset });
-          await this._throttle(read);
+        let sent = 0;
+        let acked = 0;
+        while (offset < stat.size || sent > acked) {
+          while (offset < stat.size && sent - acked < uploadWindow) {
+            const len = Math.min(chunkSize, stat.size - offset);
+            const buf = Buffer.alloc(len);
+            const read = fs.readSync(fd, buf, 0, len, offset);
+            if (read <= 0) break;
+            const data = buf.subarray(0, read);
+            let ok;
+            if (binary) {
+              ok = this.gateway.sendBinary(
+                clientId,
+                encodeBinaryFrame(BINARY_KIND.FILE_UPLOAD_CHUNK, { transferId, offset }, data),
+              );
+            } else {
+              ok = this.gateway.send(clientId, {
+                type: MSG.FILE_UPLOAD_CHUNK,
+                transferId,
+                offset,
+                data: data.toString('base64'),
+              });
+            }
+            if (!ok) throw new Error('客户端已断开');
+            sent += 1;
+            offset += read;
+            await this._throttle(read);
+          }
+          if (sent > acked) {
+            const ack = await this._waitOneUploadAck(transferId);
+            acked += 1;
+            this.store.updateTransfer(transferId, { offset: Number(ack.received ?? offset) });
+          }
         }
       } finally {
         fs.closeSync(fd);
+        this.uploadAcks.delete(transferId);
       }
 
-      const done = await this._wait(transferId, MSG.FILE_UPLOAD_DONE, 120_000);
+      const done = await donePromise;
       if (done.size != null && Number(done.size) !== stat.size) {
         throw new Error(`上传后大小不一致: ${done.size} != ${stat.size}`);
       }
@@ -234,6 +313,7 @@ export class FileManager {
         transferId,
         path: remotePath,
         offset: 0,
+        chunkSize: Math.max(64 * 1024, Number(this.config.limits.maxChunkBytes) || 1024 * 1024),
       });
       const done = await donePromise;
       fs.fsyncSync(fd);
@@ -300,7 +380,9 @@ export class FileManager {
       return;
     }
     try {
-      const data = Buffer.from(String(msg.data || ''), 'base64');
+      const data = Buffer.isBuffer(msg.rawData)
+        ? msg.rawData
+        : Buffer.from(String(msg.data || ''), 'base64');
       fs.writeSync(fd, data, 0, data.length, Number(msg.offset));
       this.store.updateTransfer(transfer.id, { offset: Number(msg.offset) + data.length });
       this.gateway.send(clientId, {

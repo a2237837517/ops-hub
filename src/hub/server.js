@@ -17,6 +17,7 @@ import { loadManifest, requestUpgrade } from './upgrade.js';
 import { appendChunk, cleanupStaleUploads, completeUpload, createUpload } from './resumable-upload.js';
 import { Store } from '../store.js';
 import { createMcpRouter } from '../mcp/server.js';
+import { JOB_STATUS } from '../protocol.js';
 import { cleanupAgentPackages, privatePackageFile } from './agent-package.js';
 import { PROJECT_ROOT } from '../config/index.js';
 import { Logger, randomId, nowIso, clamp, randomToken } from '../utils.js';
@@ -745,6 +746,22 @@ export async function startHub(config) {
     res.json({ success: true, jobs: jobs.listJobs({ clientId: agent.id, limit: 100 }) });
   });
 
+  app.post('/api/clients/:id/shell-session', asyncHandler(async (req, res) => {
+    const agent = store.findAgent(req.params.id);
+    if (!agent) return res.status(404).json({ success: false, message: 'client not found' });
+    const action = String(req.body?.action || '').trim();
+    if (!['open', 'list', 'close'].includes(action)) {
+      return res.status(400).json({ success: false, message: 'action must be open/list/close' });
+    }
+    const params = action === 'open'
+      ? { shell: req.body?.shell || '', cwd: req.body?.cwd || '' }
+      : action === 'close'
+        ? { sessionId: req.body?.sessionId || '' }
+        : {};
+    const result = await gateway.rpc(agent.id, `shell.session.${action}`, params, 20000);
+    res.json({ success: true, ...(result && typeof result === 'object' ? result : { result }) });
+  }));
+
   app.post('/api/clients/:id/exec', asyncHandler(async (req, res) => {
     const agent = store.findAgent(req.params.id);
     if (!agent) return res.status(404).json({ success: false, message: 'client not found' });
@@ -754,6 +771,9 @@ export async function startHub(config) {
       cwd: req.body.cwd,
       env: req.body.env,
       timeoutMs: req.body.timeoutMs,
+      detached: Boolean(req.body.detached),
+      sessionId: req.body.sessionId || '',
+      scriptFile: req.body.scriptFile || '',
       approveDangerous: Boolean(req.body.approveDangerous),
       createdBy: 'web',
     });
@@ -788,6 +808,90 @@ export async function startHub(config) {
     } catch (error) {
       res.status(404).json({ success: false, message: error.message });
     }
+  });
+
+  // 任务输出实时推送（SSE）。终端用它替代 600ms 轮询；不可用时前端会退回轮询。
+  app.get('/api/jobs/:id/stream', (req, res) => {
+    const job = store.getJob(req.params.id);
+    if (!job) return res.status(404).json({ success: false, message: 'job not found' });
+    res.status(200);
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    if (typeof res.flushHeaders === 'function') res.flushHeaders();
+
+    let offset = Math.max(0, Number(req.query.offset) || 0);
+    let ended = false;
+    let timer = null;
+    let lastPing = Date.now();
+    const terminal = new Set([
+      JOB_STATUS.EXITED,
+      JOB_STATUS.FAILED,
+      JOB_STATUS.CANCELLED,
+      JOB_STATUS.INTERRUPTED,
+      JOB_STATUS.LOST,
+    ]);
+    const send = (event, data) => {
+      if (ended || res.writableEnded) return;
+      res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+    };
+    const cleanup = () => {
+      if (timer) clearInterval(timer);
+      timer = null;
+      if (res.writableEnded || ended) return;
+      ended = true;
+      try {
+        res.end();
+      } catch {
+        // ignore
+      }
+    };
+    const drain = () => {
+      for (let i = 0; i < 64; i += 1) {
+        const out = jobs.getOutput(req.params.id, offset, 64 * 1024);
+        if (!out.text) break;
+        offset = out.nextOffset;
+        send('output', { text: out.text, nextOffset: offset, size: out.size });
+        if (out.eof) break;
+      }
+    };
+    const tick = () => {
+      try {
+        const current = store.getJob(req.params.id);
+        if (!current) {
+          send('error', { message: 'job removed' });
+          cleanup();
+          return;
+        }
+        drain();
+        if (terminal.has(current.status)) {
+          send('status', {
+            status: current.status,
+            exitCode: current.exitCode ?? null,
+            signal: current.signal || null,
+            endedAt: current.endedAt || null,
+            error: current.error || null,
+            outputBytes: current.outputBytes ?? null,
+            truncated: Boolean(current.truncated),
+          });
+          cleanup();
+          return;
+        }
+        if (Date.now() - lastPing > 15_000) {
+          lastPing = Date.now();
+          if (!res.writableEnded) res.write(': ping\n\n');
+        }
+      } catch (error) {
+        send('error', { message: error.message });
+        cleanup();
+      }
+    };
+    timer = setInterval(tick, 100);
+    timer.unref?.();
+    req.on('close', cleanup);
+    res.on('error', cleanup);
+    tick();
   });
 
   app.post('/api/jobs/:id/cancel', (req, res) => {
@@ -1045,6 +1149,7 @@ export async function startHub(config) {
     logger.info('shutting down...');
     socks5.stop();
     tunnels.shutdown();
+    jobs.close();
     gateway.close();
     store.close();
     if (typeof server.closeAllConnections === 'function') server.closeAllConnections();

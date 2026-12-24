@@ -15,6 +15,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -43,6 +44,10 @@ type Incoming struct {
 	Env             map[string]string `json:"env"`
 	TimeoutMs       int64             `json:"timeoutMs"`
 	MaxOutputBytes  int64             `json:"maxOutputBytes"`
+	Detached        bool              `json:"detached"`
+	ScriptFile      string            `json:"scriptFile"`
+	SessionID       string            `json:"sessionId"`
+	Features        []string          `json:"features"`
 	Offset          int64             `json:"offset"`
 	EndOffset       int64             `json:"endOffset"`
 	Seq             int64             `json:"seq"`
@@ -60,6 +65,8 @@ type Incoming struct {
 	Overwrite       bool              `json:"overwrite"`
 	CreateDirs      bool              `json:"createDirs"`
 	Received        int64             `json:"received"`
+	RawData         []byte            `json:"-"`
+	ChunkSize       int64             `json:"chunkSize"`
 }
 
 type Agent struct {
@@ -84,6 +91,11 @@ type Agent struct {
 
 	streams   map[uint32]*agentStream
 	streamsMu sync.Mutex
+
+	binaryChunks atomic.Bool
+
+	sessions   map[string]*ShellSession
+	sessionsMu sync.Mutex
 }
 
 func NewAgent(cfg *Config, logger *Logger) *Agent {
@@ -94,6 +106,7 @@ func NewAgent(cfg *Config, logger *Logger) *Agent {
 		uploads:   make(map[string]*UploadTransfer),
 		downloads: make(map[string]*DownloadTransfer),
 		streams:   make(map[uint32]*agentStream),
+		sessions:  make(map[string]*ShellSession),
 	}
 }
 
@@ -150,6 +163,7 @@ func (a *Agent) Run(ctx context.Context) {
 	}
 	a.log.Infof("agent 退出，停止所有任务")
 	a.killAllJobs()
+	a.closeAllSessions()
 }
 
 func (a *Agent) connectAndServe(ctx context.Context) error {
@@ -195,7 +209,7 @@ func (a *Agent) connectAndServe(ctx context.Context) error {
 			return err
 		}
 		if msgType == websocket.BinaryMessage {
-			a.handleStreamFrame(raw)
+			a.handleBinaryMessage(raw)
 			continue
 		}
 		var msg Incoming
@@ -254,6 +268,7 @@ func (a *Agent) sendHello() error {
 		"agentToken":         a.cfg.AgentToken,
 		"machineId":          machineKey(),
 		"machineFingerprint": machineFingerprint(),
+		"features":           agentFeatures(),
 		"jobs":               a.jobStates(),
 	})
 }
@@ -270,11 +285,13 @@ func (a *Agent) handleMessage(msg Incoming) {
 		if msg.HeartbeatSec > 0 {
 			a.cfg.HeartbeatIntervalSec = msg.HeartbeatSec
 		}
+		a.setServerFeatures(msg.Features)
 		a.log.Infof("注册成功 clientId=%s", a.cfg.ClientID)
 		a.startHeartbeat()
 		// 升级看门狗靠这个时间戳判断新版本是否已经连上 hub。
 		writeHealthMarker()
-		_ = a.send(map[string]any{"type": "agent.info", "info": collectInfo(nil)})
+		// 不再在握手后主动全量采集 host 信息：Hub 会在需要时 RPC 拉取，
+		// 避免连接时重复跑磁盘/网络/能力探测。
 	case "agent.upgrade":
 		go a.handleUpgrade(msg)
 	case "hello_error":
@@ -400,6 +417,48 @@ func (a *Agent) handleRPC(msg Incoming) {
 
 func (a *Agent) dispatchRPC(method string, raw json.RawMessage) (any, error) {
 	switch method {
+	case "client.shell_caps":
+		return probeShellCaps(), nil
+	case "sys.wait":
+		var params SysWaitParams
+		if err := json.Unmarshal(raw, &params); err != nil {
+			return nil, err
+		}
+		return sysWait(params)
+	case "sys.processes":
+		var params SysProcessesParams
+		if err := json.Unmarshal(raw, &params); err != nil {
+			return nil, err
+		}
+		return sysProcesses(params)
+	case "sys.ports":
+		var params SysPortsParams
+		if err := json.Unmarshal(raw, &params); err != nil {
+			return nil, err
+		}
+		return sysPorts(params)
+	case "sys.services":
+		var params SysServicesParams
+		if err := json.Unmarshal(raw, &params); err != nil {
+			return nil, err
+		}
+		return sysServices(params)
+	case "sys.service":
+		var params SysServiceParams
+		if err := json.Unmarshal(raw, &params); err != nil {
+			return nil, err
+		}
+		return sysService(params)
+	case "shell.session.open":
+		var params ShellSessionOpenParams
+		_ = json.Unmarshal(raw, &params)
+		return a.openSession(params)
+	case "shell.session.list":
+		return a.listSessions(), nil
+	case "shell.session.close":
+		var params ShellSessionCloseParams
+		_ = json.Unmarshal(raw, &params)
+		return a.closeSession(params.SessionID), nil
 	case "client.info":
 		var params struct {
 			Include []string `json:"include"`
@@ -430,8 +489,8 @@ func (a *Agent) dispatchRPC(method string, raw json.RawMessage) (any, error) {
 			return nil, err
 		}
 		return map[string]any{
-			"ok":      true,
-			"message": "SharedSection 服务段已调整为 4096；重启机器后彻底生效",
+			"ok":             true,
+			"message":        "SharedSection 服务段已调整为 4096；重启机器后彻底生效",
 			"rebootRequired": true,
 		}, nil
 
@@ -549,15 +608,25 @@ func (a *Agent) deleteJob(id string) {
 }
 
 func (a *Agent) sendChunk(jobID string, offset, endOffset, seq int64, stream string, data []byte, truncated bool) {
-	_ = a.send(map[string]any{
-		"type":      "exec.chunk",
+	header := map[string]any{
 		"jobId":     jobID,
 		"offset":    offset,
 		"endOffset": endOffset,
 		"seq":       seq,
 		"stream":    stream,
-		"data":      base64.StdEncoding.EncodeToString(data),
 		"truncated": truncated,
 		"sentAt":    time.Now().UnixMilli(),
-	})
+	}
+	if a.binaryChunks.Load() {
+		if err := a.sendBinaryFrame(binaryKindExecChunk, header, data); err == nil {
+			return
+		}
+	}
+	payload := make(map[string]any, len(header)+2)
+	for k, v := range header {
+		payload[k] = v
+	}
+	payload["type"] = "exec.chunk"
+	payload["data"] = base64.StdEncoding.EncodeToString(data)
+	_ = a.send(payload)
 }

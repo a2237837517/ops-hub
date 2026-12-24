@@ -24,6 +24,10 @@ function errorResult(error) {
   return textResult(`ERROR: ${error?.message || error}`, true);
 }
 
+function agentSupports(agent, feature) {
+  return Boolean(agent && Array.isArray(agent.features) && agent.features.includes(feature));
+}
+
 function clientSummary(agent) {
   return {
     id: agent.id,
@@ -66,19 +70,20 @@ function detectShellWrapping(command, shell, clientOs) {
   }
 
   // Windows: powershell -Command "..." / cmd /c "..."
-  const psWrapped = cmd.match(/^powershell(?:\.exe)?\s+(?:-NoProfile\s+)?(?:-NonInteractive\s+)?(?:-ExecutionPolicy\s+\S+\s+)?-Command\s+(["'])([\s\S]*)\1$/i);
+  const psWrapped = cmd.match(/^(powershell|pwsh)(?:\.exe)?\s+(?:-NoProfile\s+)?(?:-NoLogo\s+)?(?:-NonInteractive\s+)?(?:-ExecutionPolicy\s+\S+\s+)?-Command\s+(["'])([\s\S]*)\2$/i);
   if (psWrapped) {
-    const inner = psWrapped[2].replace(/\\"/g, '"').replace(/\\\\/g, '\\').trim();
+    const shellName = psWrapped[1].toLowerCase() === 'pwsh' ? 'pwsh' : 'powershell';
+    const inner = psWrapped[3].replace(/\\"/g, '"').replace(/\\\\/g, '\\').trim();
     const shown = inner.length > 200 ? `${inner.slice(0, 200)}...` : inner;
     return {
       wrapped: true,
-      shell: 'powershell',
+      shell: shellName,
       command: inner,
       message: [
-        '⚠ 你套了一层 powershell -Command "..."，会被二次解析。本次已自动拆壳执行成功。',
+        `⚠ 你套了一层 ${shellName} -Command "..."，会被二次解析。本次已自动拆壳执行成功。`,
         '',
         '下次照这样写（去掉外层，直接给 PowerShell 语句）：',
-        '  shell: "powershell"',
+        `  shell: "${shellName}"`,
         `  command: ${shown}`,
       ].join('\n'),
     };
@@ -109,10 +114,12 @@ function formatJobOutput(result, maxBytes = 64 * 1024, hints = null, truncMode =
     `client: ${job.clientName} (${job.clientId})`,
     `job: ${job.id}`,
     `status: ${job.status}`,
-    `exit_code: ${job.exitCode ?? '-'}`,
+    `exit_code: ${job.exitCode ?? '-'}${job.signal ? ` (signal ${job.signal})` : ''}`,
     `started: ${job.startedAt || '-'}`,
     `ended: ${job.endedAt || '-'}`,
     `output_bytes: ${result.size}`,
+    ...(job.detached ? ['mode: detached'] : []),
+    ...(job.sessionId ? [`session: ${job.sessionId}`] : []),
     `error: ${job.error || '-'}`,
   ].join('\n');
 
@@ -605,10 +612,12 @@ function createMcpServer({ config, gateway, jobs, files, store, logger }) {
       inputSchema: {
         clientId: z.string().describe('客户端 ID 或名称'),
         command: z.string().describe('要执行的命令'),
-        shell: z.enum(['cmd', 'powershell', 'bash', 'sh']).optional().describe('shell 类型；Windows 默认 cmd，Linux 默认 bash'),
+        shell: z.enum(['auto', 'cmd', 'powershell', 'pwsh', 'bash', 'sh', 'zsh']).optional().describe('shell 类型；Windows 默认 cmd，Linux 默认 bash；auto 自动选可用 shell（Windows 优先 pwsh，其次 powershell/cmd；Linux 优先 bash）'),
         cwd: z.string().optional().describe('工作目录'),
         env: z.record(z.string()).optional().describe('本次命令的额外环境变量，例如 {"MC_HOST":"http://localhost:9000"}'),
         timeoutMs: z.number().int().positive().optional().describe('超时毫秒，默认 24 小时'),
+        detached: z.boolean().optional().describe('脱离运行：主进程退出后立即结束任务，不等待后台子进程关闭管道（适合启动脚本/服务）'),
+        sessionId: z.string().optional().describe('持久 shell 会话 ID（先用 ops_shell_session open 获取）；同会话内 cd/环境变量会保留'),
         waitMs: z.number().int().min(0).max(120000).optional().describe('同步等待毫秒，默认 15000；0 表示立即返回 job_id'),
         outputMode: z
           .enum(['head-tail', 'tail', 'head'])
@@ -617,7 +626,7 @@ function createMcpServer({ config, gateway, jobs, files, store, logger }) {
         approveDangerous: z.boolean().optional().describe('确认执行高危命令'),
       },
     },
-    async ({ clientId, command, shell, cwd, env, timeoutMs, waitMs, outputMode, approveDangerous }) => {
+    async ({ clientId, command, shell, cwd, env, timeoutMs, waitMs, outputMode, approveDangerous, detached, sessionId }) => {
       try {
         const id = resolveClientId(clientId);
         const agent = store.getAgent(id);
@@ -629,6 +638,8 @@ function createMcpServer({ config, gateway, jobs, files, store, logger }) {
           cwd,
           env,
           timeoutMs,
+          detached: Boolean(detached),
+          sessionId: sessionId || '',
           approveDangerous,
           createdBy: 'mcp',
         });
@@ -1112,7 +1123,7 @@ function createMcpServer({ config, gateway, jobs, files, store, logger }) {
             z.object({
               label: z.string().optional().describe('这条命令的标签，回显用'),
               command: z.string().describe('要执行的命令'),
-              shell: z.enum(['cmd', 'powershell', 'bash', 'sh']).optional(),
+              shell: z.enum(['auto', 'cmd', 'powershell', 'pwsh', 'bash', 'sh', 'zsh']).optional(),
               cwd: z.string().optional(),
               env: z.record(z.string()).optional(),
               timeoutMs: z.number().int().positive().optional(),
@@ -1196,7 +1207,7 @@ function createMcpServer({ config, gateway, jobs, files, store, logger }) {
       inputSchema: {
         clientId: z.string().describe('客户端 ID 或名称'),
         script: z.string().describe('脚本内容'),
-        shell: z.enum(['powershell', 'cmd', 'bash', 'sh']).optional().describe('默认 Windows 用 powershell、Linux 用 bash'),
+        shell: z.enum(['auto', 'powershell', 'pwsh', 'cmd', 'bash', 'sh', 'zsh']).optional().describe('默认 Windows 用 powershell（有 pwsh 时自动用 pwsh）、Linux 用 bash'),
         cwd: z.string().optional().describe('工作目录'),
         env: z.record(z.string()).optional(),
         timeoutMs: z.number().int().positive().optional(),
@@ -1212,7 +1223,19 @@ function createMcpServer({ config, gateway, jobs, files, store, logger }) {
         id = resolveClientId(clientId);
         const agent = store.getAgent(id);
         const windows = /windows/i.test(String(agent?.os || ''));
-        const chosenShell = shell || (windows ? 'powershell' : 'bash');
+        let caps = agent?.caps || agent?.info?.caps || null;
+        if (!caps && agentSupports(agent, 'shell.caps')) {
+          try {
+            caps = await files.rpc(id, 'client.shell_caps', {}, 15000);
+            store.updateAgent(id, { caps });
+          } catch {
+            caps = null;
+          }
+        }
+        let chosenShell = shell || (windows ? 'powershell' : 'bash');
+        if (chosenShell === 'auto') {
+          chosenShell = caps?.preferred || (windows ? 'powershell' : 'bash');
+        }
         const ext = windows ? (chosenShell === 'cmd' ? '.bat' : '.ps1') : '.sh';
         const baseName = `ops-script-${randomToken(6).replace(/[^a-zA-Z0-9]/g, '')}${ext}`;
         remotePath = windows ? `C:\\Windows\\Temp\\${baseName}` : `/tmp/${baseName}`;
@@ -1229,21 +1252,43 @@ function createMcpServer({ config, gateway, jobs, files, store, logger }) {
           logger?.warn(`agent ${agent?.version || '?'} 不支持 utf-8-bom，已回退 utf-8：${remotePath}`);
         }
 
-        // 不能给 -File 路径加引号：经 cmd /c 转发时 Go 会再套一层引号，
-        // PowerShell 收到 \"-File\"\"C:\...\"\"\" 就报“路径中具有非法字符”。
-        // 临时文件名是我们自己生成的，不含空格，直接给裸路径即可。
-        const command = windows
-          ? `powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File ${remotePath}`
-          : `${chosenShell} '${remotePath}'`;
-
-        const job = await jobs.startJob(id, {
-          command,
-          shell: windows ? 'cmd' : chosenShell,
-          cwd,
-          env,
-          timeoutMs,
-          createdBy: 'mcp',
-        });
+        // 新 agent 直接按 scriptFile 执行，避免经过 cmd /c powershell 二次解析；
+        // 旧 agent 保持原命令行兼容。
+        let job;
+        if (agentSupports(agent, 'scriptFile')) {
+          let runShell = chosenShell;
+          if (windows && runShell === 'powershell') {
+            const shells = Array.isArray(caps?.shells) ? caps.shells : [];
+            if (caps?.pwsh || shells.some((item) => item.name === 'pwsh')) runShell = 'pwsh';
+          }
+          if (windows && (runShell === 'bash' || runShell === 'sh' || runShell === 'zsh')) {
+            runShell = caps?.preferred || 'powershell';
+          }
+          job = await jobs.startJob(id, {
+            command: remotePath,
+            scriptFile: remotePath,
+            shell: runShell,
+            cwd,
+            env,
+            timeoutMs,
+            createdBy: 'mcp',
+          });
+        } else {
+          // 不能给 -File 路径加引号：经 cmd /c 转发时 Go 会再套一层引号，
+          // PowerShell 收到 \"-File\"\"C:\...\"\"\" 就报“路径中具有非法字符”。
+          // 临时文件名是我们自己生成的，不含空格，直接给裸路径即可。
+          const command = windows
+            ? `powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File ${remotePath}`
+            : `${chosenShell} '${remotePath}'`;
+          job = await jobs.startJob(id, {
+            command,
+            shell: windows ? 'cmd' : chosenShell,
+            cwd,
+            env,
+            timeoutMs,
+            createdBy: 'mcp',
+          });
+        }
         const waited = await jobs.waitForJob(job.id, waitMs);
         const budget = Math.min(config.limits.maxReadBytes, 64 * 1024);
         let output;
@@ -1287,26 +1332,46 @@ function createMcpServer({ config, gateway, jobs, files, store, logger }) {
         type: z.enum(['port', 'process', 'file', 'job']).describe('等待条件类型'),
         target: z.string().describe('端口号 / 进程名 / 文件路径 / jobId'),
         timeoutMs: z.number().int().min(1000).max(600000).optional().describe('最长等待毫秒，默认 120000'),
-        intervalMs: z.number().int().min(200).max(30000).optional().describe('轮询间隔毫秒，默认 2000'),
-        shell: z.enum(['cmd', 'powershell', 'bash', 'sh']).optional(),
+        intervalMs: z.number().int().min(50).max(30000).optional().describe('检查间隔毫秒，默认 200（原生等待）'),
+        shell: z.enum(['auto', 'cmd', 'powershell', 'pwsh', 'bash', 'sh', 'zsh']).optional(),
       },
     },
-    async ({ clientId, type, target, timeoutMs = 120_000, intervalMs = 2000, shell }) => {
+    async ({ clientId, type, target, timeoutMs = 120_000, intervalMs = 200, shell }) => {
       try {
         const id = resolveClientId(clientId);
         const agent = store.getAgent(id);
+        const startedAt = Date.now();
+        if (type === 'job') {
+          if (!store.getJob(target)) throw new Error(`任务不存在: ${target}`);
+          const waited = await jobs.waitForJob(target, timeoutMs);
+          const ready = ['exited', 'failed', 'cancelled', 'interrupted', 'lost'].includes(waited.status);
+          return textResult({
+            ready,
+            type,
+            target,
+            elapsedMs: Date.now() - startedAt,
+            polls: 1,
+            detail: waited.status,
+            ...(ready ? {} : { timeout: true }),
+          });
+        }
+
+        if (agentSupports(agent, 'sys.wait')) {
+          const result = await files.rpc(
+            id,
+            'sys.wait',
+            { type, target: String(target), timeoutMs, intervalMs },
+            Math.max(5000, timeoutMs + 10_000),
+          );
+          return textResult(result);
+        }
+
+        // 旧 agent 兼容：仍然是 shell 轮询
         const windows = /windows/i.test(String(agent?.os || ''));
         const deadline = Date.now() + timeoutMs;
-        const startedAt = Date.now();
         let polls = 0;
-
         const check = async () => {
           polls += 1;
-          if (type === 'job') {
-            const job = store.getJob(target);
-            if (!job) throw new Error(`任务不存在: ${target}`);
-            return { ready: ['exited', 'failed', 'cancelled', 'interrupted', 'lost'].includes(job.status), detail: job.status };
-          }
           let command;
           if (type === 'port') {
             const port = Number(target);
@@ -1335,7 +1400,6 @@ function createMcpServer({ config, gateway, jobs, files, store, logger }) {
             detail: done.status,
           };
         };
-
         for (;;) {
           const result = await check();
           if (result.ready) {
@@ -1346,6 +1410,224 @@ function createMcpServer({ config, gateway, jobs, files, store, logger }) {
           }
           await new Promise((resolve) => setTimeout(resolve, intervalMs));
         }
+      } catch (error) {
+        return errorResult(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    'ops_list_processes',
+    {
+      title: '查询客户端进程',
+      description: '用 Agent 原生查询进程列表（不走 shell，毫秒级返回，避免文本解析）。需要 Agent 0.1.32+。',
+      inputSchema: {
+        clientId: z.string().describe('客户端 ID 或名称'),
+        filter: z.string().optional().describe('按进程名 / 命令行 / PID 过滤，不区分大小写'),
+        limit: z.number().int().min(1).max(2000).optional().describe('最多返回条数，默认 200'),
+      },
+    },
+    async ({ clientId, filter, limit }) => {
+      try {
+        const id = resolveClientId(clientId);
+        return textResult(await files.rpc(id, 'sys.processes', { filter: filter || '', limit: limit || 200 }, 30000));
+      } catch (error) {
+        return errorResult(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    'ops_list_ports',
+    {
+      title: '查询客户端端口',
+      description: '用 Agent 原生查询监听/连接端口及占用 PID、进程名（不走 shell，避免 findstr/tasklist 解析问题）。需要 Agent 0.1.32+。',
+      inputSchema: {
+        clientId: z.string().describe('客户端 ID 或名称'),
+        port: z.number().int().min(1).max(65535).optional().describe('只看某个端口'),
+        listeningOnly: z.boolean().optional().describe('只看 LISTEN，默认 true'),
+        limit: z.number().int().min(1).max(2000).optional().describe('最多返回条数，默认 300'),
+      },
+    },
+    async ({ clientId, port, listeningOnly, limit }) => {
+      try {
+        const id = resolveClientId(clientId);
+        return textResult(
+          await files.rpc(
+            id,
+            'sys.ports',
+            { port: port || 0, listeningOnly: listeningOnly !== false, limit: limit || 300 },
+            30000,
+          ),
+        );
+      } catch (error) {
+        return errorResult(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    'ops_services',
+    {
+      title: '查询或控制客户端服务',
+      description: '列出系统服务（原生 API / systemctl），或在指定 action 时启动/停止/重启服务。需要 Agent 0.1.32+。',
+      inputSchema: {
+        clientId: z.string().describe('客户端 ID 或名称'),
+        filter: z.string().optional().describe('按服务名/显示名过滤'),
+        action: z.enum(['start', 'stop', 'restart']).optional().describe('不传则只查询；传了则对 name 执行动作'),
+        name: z.string().optional().describe('action 对应的服务名'),
+        limit: z.number().int().min(1).max(2000).optional().describe('最多返回条数，默认 300'),
+      },
+    },
+    async ({ clientId, filter, action, name, limit }) => {
+      try {
+        const id = resolveClientId(clientId);
+        if (action) {
+          if (!name) throw new Error('action 需要同时传 name');
+          return textResult(await files.rpc(id, 'sys.service', { name, action }, 60000));
+        }
+        return textResult(
+          await files.rpc(id, 'sys.services', { filter: filter || '', limit: limit || 300 }, 30000),
+        );
+      } catch (error) {
+        return errorResult(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    'ops_shell_session',
+    {
+      title: '持久 shell 会话',
+      description:
+        '管理客户端的持久 shell 会话。open 返回 sessionId，之后用 ops_exec 传 sessionId 即可在同一 shell 中连续执行命令（cd/环境变量/shell 状态保留）。支持 list / open / close。需要 Agent 0.1.32+。',
+      inputSchema: {
+        clientId: z.string().describe('客户端 ID 或名称'),
+        action: z.enum(['list', 'open', 'close']).describe('list 查看、open 新建、close 关闭'),
+        sessionId: z.string().optional().describe('close 时的会话 ID'),
+        shell: z.enum(['auto', 'cmd', 'powershell', 'pwsh', 'bash', 'sh', 'zsh']).optional().describe('open 时使用的 shell'),
+        cwd: z.string().optional().describe('open 时的初始工作目录'),
+      },
+    },
+    async ({ clientId, action, sessionId, shell, cwd }) => {
+      try {
+        const id = resolveClientId(clientId);
+        if (action === 'list') {
+          return textResult(await files.rpc(id, 'shell.session.list', {}, 10000));
+        }
+        if (action === 'open') {
+          return textResult(
+            await files.rpc(id, 'shell.session.open', { shell: shell || '', cwd: cwd || '' }, 20000),
+          );
+        }
+        return textResult(
+          await files.rpc(id, 'shell.session.close', { sessionId: sessionId || '' }, 10000),
+        );
+      } catch (error) {
+        return errorResult(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    'ops_exec_multi',
+    {
+      title: '多客户端并行执行命令',
+      description:
+        '把同一条命令并行下发到多台客户端（例如一组学校同时查端口/查版本），一次调用返回每台的结果。单台批量命令请用 ops_exec_batch。',
+      inputSchema: {
+        clientIds: z.array(z.string()).min(1).max(50).describe('客户端 ID 或名称列表'),
+        command: z.string().describe('要执行的命令'),
+        shell: z.enum(['auto', 'cmd', 'powershell', 'pwsh', 'bash', 'sh', 'zsh']).optional(),
+        cwd: z.string().optional(),
+        env: z.record(z.string()).optional(),
+        timeoutMs: z.number().int().positive().optional(),
+        waitMs: z.number().int().min(1000).max(120000).optional().describe('每台等待上限，默认 30000'),
+        outputMode: z.enum(['head-tail', 'tail', 'head']).optional(),
+        approveDangerous: z.boolean().optional(),
+        concurrency: z.number().int().min(1).max(16).optional().describe('并行度，默认 4'),
+      },
+    },
+    async ({
+      clientIds,
+      command,
+      shell,
+      cwd,
+      env,
+      timeoutMs,
+      waitMs = 30_000,
+      outputMode = 'head-tail',
+      approveDangerous,
+      concurrency = 4,
+    }) => {
+      try {
+        const resolved = [];
+        const rejected = [];
+        const seen = new Set();
+        for (const rawId of clientIds) {
+          try {
+            const id = resolveClientId(rawId);
+            if (!seen.has(id)) {
+              seen.add(id);
+              resolved.push(id);
+            }
+          } catch (error) {
+            rejected.push({ clientId: rawId, status: 'rejected', error: error.message });
+          }
+        }
+        const results = new Array(resolved.length);
+        let cursor = 0;
+        const worker = async () => {
+          for (;;) {
+            const index = cursor;
+            cursor += 1;
+            if (index >= resolved.length) return;
+            const id = resolved[index];
+            const agent = store.getAgent(id);
+            try {
+              const wrapper = detectShellWrapping(command, shell, agent?.os);
+              const job = await jobs.startJob(id, {
+                command: wrapper.command || command,
+                shell: shell && !wrapper.wrapped ? shell : wrapper.shell,
+                cwd,
+                env,
+                timeoutMs,
+                approveDangerous,
+                createdBy: 'mcp',
+              });
+              const done = await jobs.waitForJob(job.id, waitMs);
+              const budget = Math.min(config.limits.maxReadBytes, 8 * 1024);
+              let output;
+              if (outputMode === 'tail') output = jobs.getOutputTail(job.id, budget);
+              else if (outputMode === 'head') output = jobs.getOutput(job.id, 0, budget);
+              else output = jobs.getOutputHeadTail(job.id, budget);
+              results[index] = {
+                clientId: id,
+                client: agent?.displayName || agent?.name || id,
+                jobId: job.id,
+                status: done.status,
+                exitCode: done.exitCode ?? null,
+                output: output.text || '',
+                ...(done.error ? { error: done.error } : {}),
+              };
+            } catch (error) {
+              results[index] = {
+                clientId: id,
+                client: agent?.displayName || agent?.name || id,
+                status: 'rejected',
+                error: error.message,
+              };
+            }
+          }
+        };
+        const workers = Math.min(Math.max(1, concurrency), Math.max(1, resolved.length));
+        await Promise.all(Array.from({ length: workers }, () => worker()));
+        return textResult({
+          total: resolved.length + rejected.length,
+          failed: results.filter((r) => !r || r.status === 'failed' || r.status === 'rejected').length +
+            rejected.filter((r) => r.status === 'rejected').length,
+          results: [...results.filter(Boolean), ...rejected],
+        });
       } catch (error) {
         return errorResult(error);
       }
@@ -1388,6 +1670,6 @@ function createMcpServer({ config, gateway, jobs, files, store, logger }) {
     },
   );
 
-  logger?.info(`MCP server ${SERVER_NAME}@${SERVER_VERSION} 已注册 29 个工具`);
+  logger?.info(`MCP server ${SERVER_NAME}@${SERVER_VERSION} 已注册 35 个工具`);
   return server;
 }
