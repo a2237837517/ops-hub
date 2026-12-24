@@ -16,11 +16,12 @@ import zhCN from 'ant-design-vue/es/locale/zh_CN';
 import { theme } from 'ant-design-vue';
 import { auth, clearToken, setToken } from './stores/auth.js';
 import { setEnabledModuleIds } from './modules/index.js';
-import { api } from './api/http.js';
+import { apiWithToken } from './api/http.js';
 import LoginView from './views/LoginView.vue';
 import AppLayout from './components/layout/AppLayout.vue';
 
-const ready = ref(!auth.token);
+const initialUrlToken = new URLSearchParams(location.search).get('token');
+const ready = ref(!auth.token && !initialUrlToken);
 
 const themeConfig = {
   algorithm: theme.darkAlgorithm,
@@ -47,9 +48,9 @@ function stripTokenFromUrl() {
   history.replaceState(null, '', location.pathname + location.hash);
 }
 
-async function syncEnabledModules() {
+async function syncEnabledModules(token) {
   try {
-    const me = await api('/api/me');
+    const me = await apiWithToken(token, '/api/me');
     setEnabledModuleIds(Array.isArray(me.modules) ? me.modules : null);
   } catch {
     setEnabledModuleIds(null);
@@ -58,11 +59,13 @@ async function syncEnabledModules() {
 
 async function applyUrlToken(token) {
   stripTokenFromUrl();
-  setToken(token);
   try {
-    await api('/api/auth/check');
-    await syncEnabledModules();
+    // 先校验 URL Token，再写入登录态，避免无效 Token 时页面从登录页跳转一下再回来。
+    await apiWithToken(token, '/api/auth/check');
+    await syncEnabledModules(token);
+    setToken(token);
   } catch (error) {
+    setEnabledModuleIds(null);
     clearToken(error?.status === 401 ? 'Token 无效' : error.message || '登录失败');
   } finally {
     ready.value = true;
@@ -80,11 +83,11 @@ onMounted(async () => {
     return;
   }
   try {
-    await api('/api/auth/check');
-    await syncEnabledModules();
-  } catch {
-    // 401 已由 api 层清掉 token 并写入错误信息。
+    await apiWithToken(auth.token, '/api/auth/check');
+    await syncEnabledModules(auth.token);
+  } catch (error) {
     setEnabledModuleIds(null);
+    clearToken(error?.status === 401 ? 'Token 无效' : error.message || '登录失败');
   } finally {
     ready.value = true;
   }

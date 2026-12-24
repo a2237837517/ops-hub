@@ -277,6 +277,9 @@ function renderLogin() {
         <input type="password" name="password" autocomplete="current-password" required />
       </div>
       <button class="btn primary" type="submit" style="width:100%;justify-content:center">登录</button>
+      <div class="login-error-slot" style="min-height:42px;margin-top:10px;display:flex;align-items:center">
+        <div id="login-error" class="msg error" style="width:100%;${state.authError ? '' : 'display:none'}">${esc(state.authError)}</div>
+      </div>
     </form>
   `;
   return `
@@ -296,7 +299,6 @@ function renderLogin() {
           </div>
         ` : ''}
         ${mode === 'register' ? registerForm : loginForm}
-        ${state.authError ? `<div class="msg error" style="margin-top:12px">${esc(state.authError)}</div>` : ''}
         <p class="muted small" style="margin:14px 0 0;line-height:1.6">
           账号由管理员创建${regEnabled ? '，也可以使用邮箱验证码自助注册' : ''}。平台管理员也可以使用 Ops Hub 原管理 Token 直接访问运维面板。
         </p>
@@ -907,10 +909,19 @@ async function reloadCurrent() {
   render();
 }
 
+function setLoginError(message = '') {
+  state.authError = message;
+  const el = document.querySelector('#login-error');
+  if (!el) return;
+  el.textContent = message;
+  el.style.display = message ? '' : 'none';
+}
+
 async function postLogin(username, password) {
-  state.authError = '';
+  setLoginError('');
   try {
     const data = await api('auth/login', { method: 'POST', body: { username, password } });
+    state.authError = '';
     state.user = data.user;
     state.entitlement = data.entitlement;
     await loadBase();
@@ -918,8 +929,8 @@ async function postLogin(username, password) {
     state.activeTab = 'overview';
     render();
   } catch (error) {
-    state.authError = error.message;
-    render();
+    // 不重绘整个页面：保留输入框和焦点，仅在原位显示错误。
+    setLoginError(error.message || '登录失败');
   }
 }
 

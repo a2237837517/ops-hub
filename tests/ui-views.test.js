@@ -39,3 +39,30 @@ test('页面布局具备顶栏、左侧菜单、右侧内容与内容区标签�
   assert.match(layout, /class="page-tabs-bar"/);
   assert.match(layout, /<router-view/);
 });
+
+test('登录失败不会触发页面切换/重绘跳动', () => {
+  const login = fs.readFileSync(path.join(webSrc, 'views', 'LoginView.vue'), 'utf8');
+  const submitStart = login.indexOf('async function submit()');
+  const submitBody = login.slice(submitStart, login.indexOf('\n}', submitStart) + 2);
+  assert.ok(submitBody.indexOf('apiWithToken(token') >= 0, '登录应先使用 apiWithToken 校验');
+  assert.ok(
+    submitBody.indexOf('apiWithToken(token') < submitBody.indexOf('setToken(token)'),
+    '必须先校验 Token 成功后再 setToken，否则会闪一下主界面',
+  );
+  assert.match(submitBody, /catch[\s\S]*clearToken/);
+
+  const app = fs.readFileSync(path.join(webSrc, 'App.vue'), 'utf8');
+  const applyStart = app.indexOf('async function applyUrlToken');
+  const applyBody = app.slice(applyStart, app.indexOf('\n}', applyStart) + 2);
+  assert.ok(
+    applyBody.indexOf('apiWithToken(token') < applyBody.indexOf('setToken(token)'),
+    'URL Token 也要先校验再 setToken',
+  );
+
+  const accounts = fs.readFileSync(path.join(ROOT, 'modules', 'accounts', 'frontend', 'app.js'), 'utf8');
+  const postStart = accounts.indexOf('async function postLogin');
+  const postBody = accounts.slice(postStart, accounts.indexOf('\n}', postStart) + 2);
+  assert.match(postBody, /catch \(error\)[\s\S]*setLoginError\(/);
+  assert.doesNotMatch(postBody, /catch \(error\)[\s\S]*\brender\(\)/);
+  assert.match(accounts, /id="login-error"/);
+});

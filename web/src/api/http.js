@@ -29,8 +29,17 @@ async function parseJsonSafe(response) {
   }
 }
 
-export async function api(path, options = {}) {
-  const headers = authHeaders(options.headers || {});
+async function requestJson(path, options = {}, explicitToken = null, handleAuth = true) {
+  const headers = {
+    ...(options.headers || {}),
+    ...(explicitToken !== null
+      ? explicitToken
+        ? { Authorization: `Bearer ${explicitToken}` }
+        : {}
+      : auth.token
+        ? { Authorization: `Bearer ${auth.token}` }
+        : {}),
+  };
   let body = options.body;
   if (
     body !== undefined &&
@@ -47,11 +56,12 @@ export async function api(path, options = {}) {
   }
 
   const response = await fetch(apiUrl(path), { ...options, headers, body });
-  if (response.status === 401) {
-    handleUnauthorized();
-    throw new ApiError('unauthorized', 401);
-  }
   const contentType = response.headers.get('content-type') || '';
+  if (response.status === 401) {
+    const data = contentType.includes('application/json') ? await parseJsonSafe(response) : null;
+    if (handleAuth) handleUnauthorized();
+    throw new ApiError(data?.message || 'unauthorized', 401, data);
+  }
   if (!contentType.includes('application/json')) {
     if (!response.ok) throw new ApiError(`HTTP ${response.status}`, response.status);
     return response;
@@ -61,6 +71,15 @@ export async function api(path, options = {}) {
     throw new ApiError(data?.message || `HTTP ${response.status}`, response.status, data);
   }
   return data;
+}
+
+export async function api(path, options = {}) {
+  return requestJson(path, options, null, true);
+}
+
+// 用于登录前/临时凭证校验：不读写当前登录态，401 时不触发全局登出。
+export async function apiWithToken(token, path, options = {}) {
+  return requestJson(path, options, String(token || ''), false);
 }
 
 export async function apiBlob(path, options = {}) {

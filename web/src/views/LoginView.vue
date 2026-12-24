@@ -19,7 +19,9 @@
             @press-enter="submit"
           />
         </a-form-item>
-        <a-alert v-if="auth.error" type="error" :message="auth.error" show-icon class="login-error" />
+        <div class="login-error-slot">
+          <a-alert v-if="auth.error" type="error" :message="auth.error" show-icon class="login-error" />
+        </div>
         <a-button type="primary" html-type="submit" size="large" block :loading="loading">
           登录
         </a-button>
@@ -32,7 +34,7 @@
 import { ref } from 'vue';
 import { CloudServerOutlined } from '@ant-design/icons-vue';
 import { auth, clearToken, setToken } from '../stores/auth.js';
-import { api } from '../api/http.js';
+import { apiWithToken } from '../api/http.js';
 import { setEnabledModuleIds } from '../modules/index.js';
 
 const tokenInput = ref('');
@@ -42,15 +44,19 @@ async function submit() {
   const token = tokenInput.value.trim();
   if (!token || loading.value) return;
   loading.value = true;
-  setToken(token);
+  auth.error = '';
   try {
-    await api('/api/auth/check');
+    // 先验证再写入登录态，避免错误 Token 触发 LoginView → AppLayout → LoginView 的页面闪烁/跳动。
+    await apiWithToken(token, '/api/auth/check');
+    let modules = null;
     try {
-      const me = await api('/api/me');
-      setEnabledModuleIds(Array.isArray(me.modules) ? me.modules : null);
+      const me = await apiWithToken(token, '/api/me');
+      modules = me.modules;
     } catch {
-      setEnabledModuleIds(null);
+      modules = null;
     }
+    setEnabledModuleIds(Array.isArray(modules) ? modules : null);
+    setToken(token);
   } catch (error) {
     setEnabledModuleIds(null);
     clearToken(error?.status === 401 ? 'Token 无效' : error.message || '登录失败');
@@ -59,3 +65,12 @@ async function submit() {
   }
 }
 </script>
+
+<style scoped>
+.login-error-slot {
+  min-height: 44px;
+  margin-bottom: 8px;
+  display: flex;
+  align-items: flex-start;
+}
+</style>
