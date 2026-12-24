@@ -66,3 +66,22 @@ test('登录失败不会触发页面切换/重绘跳动', () => {
   assert.doesNotMatch(postBody, /catch \(error\)[\s\S]*\brender\(\)/);
   assert.match(accounts, /id="login-error"/);
 });
+
+test('账号中心概览与订阅分为两个独立页面', () => {
+  const accounts = fs.readFileSync(path.join(ROOT, 'modules', 'accounts', 'frontend', 'app.js'), 'utf8');
+  assert.match(accounts, /navButton\('overview', '概览'\)/);
+  assert.match(accounts, /navButton\('subscription', '订阅'\)/);
+  assert.doesNotMatch(accounts, /概览与订阅/);
+  assert.match(accounts, /case 'subscription': return renderSubscription\(\)/);
+  const overviewStart = accounts.indexOf('function renderOverview()');
+  const subscriptionStart = accounts.indexOf('function renderSubscription()');
+  const ordersStart = accounts.indexOf('function renderOrders()');
+  assert.ok(overviewStart >= 0 && subscriptionStart > overviewStart && ordersStart > subscriptionStart);
+  const overview = accounts.slice(overviewStart, subscriptionStart);
+  const subscription = accounts.slice(subscriptionStart, ordersStart);
+  assert.doesNotMatch(overview, /data-buy-plan|id="redeem-code"/, '概览页不应再包含套餐购买/兑换码');
+  assert.doesNotMatch(overview, /当前订阅/, '概览页不应再包含订阅详情');
+  assert.match(subscription, /当前订阅/);
+  assert.match(subscription, /id="redeem-code"/);
+  assert.match(subscription, /data-buy-plan/);
+});

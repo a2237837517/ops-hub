@@ -337,7 +337,8 @@ function renderNav() {
   const admin = state.user?.role === 'admin';
   return `
     <nav class="nav">
-      ${navButton('overview', '概览与订阅')}
+      ${navButton('overview', '概览')}
+      ${navButton('subscription', '订阅')}
       ${navButton('orders', '我的订单')}
       ${admin ? '<div class="nav-sep"></div>' : ''}
       ${admin ? navButton('admin-users', '用户管理') : ''}
@@ -355,68 +356,51 @@ function renderOverview() {
   const core = state.core || {};
   const caps = ent.capabilityDetails || [];
   const enabledCaps = caps.filter((c) => c.enabled);
-  const expiryLine = ent.kind === 'admin'
-    ? '管理员拥有全部能力'
-    : ent.active
-      ? `到期时间：${fmtDate(ent.expiresAt)}（剩余 ${ent.daysLeft ?? '-'} 天）`
-      : '免费试用/订阅已过期，请购买订阅或使用兑换码开通。';
   return `
     <div class="page-head">
       <div>
         <h2>欢迎，${esc(state.user.displayName || state.user.username)}</h2>
-        <p>${esc(state.user.username)} · ${esc(roleLabel(state.user.role))} · 管理你的订阅、能力与客户端</p>
+        <p>${esc(state.user.username)} · ${esc(roleLabel(state.user.role))} · 管理你的能力、客户端与 MCP 接口</p>
       </div>
       <button class="btn" data-action="reload">刷新</button>
     </div>
 
-    <div class="grid-2">
-      <div class="card">
-        <h3>当前订阅 ${statusBadge(ent)}</h3>
-        <div class="stat-line"><span class="k">套餐</span><b>${esc(ent.planName || '-')}</b></div>
-        <div class="stat-line"><span class="k">状态</span><span>${esc(ent.kind === 'admin' ? '平台管理员' : ent.kind === 'trial' ? '免费试用' : ent.kind === 'paid' ? '付费订阅' : '已过期')}</span></div>
-        <div class="stat-line"><span class="k">有效期</span><span>${esc(expiryLine)}</span></div>
-        <div class="stat-line"><span class="k">客户端额度</span><span>${ent.limits?.maxClients ?? '-'}</span></div>
-        <div class="stat-line"><span class="k">并发任务</span><span>${ent.limits?.maxConcurrentJobs ?? '-'}</span></div>
-        <div class="stat-line"><span class="k">已开通能力</span><span>${enabledCaps.length} / ${caps.length}</span></div>
+    <div class="card">
+      <h3>运维访问与客户端安装</h3>
+      <p class="card-sub">使用短期访问凭证进入 Ops Hub；客户端通过一次性注册凭证绑定到当前账号，别人看不到你的客户端。</p>
+      <div class="actions-row">
+        <button class="btn primary" data-action="get-token">获取运维访问凭证</button>
+        <button class="btn" data-action="get-enroll">生成客户端注册配置</button>
       </div>
-
-      <div class="card">
-        <h3>运维访问与客户端安装</h3>
-        <p class="card-sub">使用短期访问凭证进入 Ops Hub；客户端通过一次性注册凭证绑定到当前账号，别人看不到你的客户端。</p>
-        <div class="actions-row">
-          <button class="btn primary" data-action="get-token">获取运维访问凭证</button>
-          <button class="btn" data-action="get-enroll">生成客户端注册配置</button>
+      ${state.tokenData ? `
+        <div class="copy-box">
+          <div class="row">
+            <b>访问凭证</b>
+            <div class="actions-row">
+              <button class="btn small" data-copy="#token-text">复制 Token</button>
+              <a class="btn small primary" href="${esc(state.tokenData.launchUrl)}" target="_blank" rel="noopener">打开运维面板</a>
+            </div>
+          </div>
+          <div id="token-text" class="token-box mono">${esc(state.tokenData.token)}</div>
+          <div class="muted small" style="margin-top:6px">有效期至 ${esc(fmtDate(state.tokenData.expiresAt))}；到期后回到这里重新获取。</div>
         </div>
-        ${state.tokenData ? `
-          <div class="copy-box">
-            <div class="row">
-              <b>访问凭证</b>
-              <div class="actions-row">
-                <button class="btn small" data-copy="#token-text">复制 Token</button>
-                <a class="btn small primary" href="${esc(state.tokenData.launchUrl)}" target="_blank" rel="noopener">打开运维面板</a>
-              </div>
-            </div>
-            <div id="token-text" class="token-box mono">${esc(state.tokenData.token)}</div>
-            <div class="muted small" style="margin-top:6px">有效期至 ${esc(fmtDate(state.tokenData.expiresAt))}；到期后回到这里重新获取。</div>
-          </div>
-        ` : ''}
-        ${state.enrollData ? `
-          <div class="copy-box">
-            <div class="row">
-              <b>客户端配置（一次性）</b>
-              <div class="actions-row">
-                <button class="btn small" data-copy="#enroll-config">复制 config.json</button>
-                <a class="btn small" href="${esc((core.downloadsUrl || '') + 'ops-agent-windows-amd64.zip')}" target="_blank" rel="noopener">Windows 安装包</a>
-                <a class="btn small" href="${esc((core.downloadsUrl || '') + 'ops-agent-linux-amd64.tar.gz')}" target="_blank" rel="noopener">Linux 安装包</a>
-              </div>
-            </div>
-            <pre id="enroll-config" class="token-box mono" style="margin:0">${esc(JSON.stringify(state.enrollData.agentConfig, null, 2))}</pre>
-            <div class="muted small" style="margin-top:6px">
-              凭证有效期至 ${esc(fmtDate(state.enrollData.expiresAt))}；最多绑定 ${state.enrollData.maxClients ?? '不限'} 个客户端；安装后只有当前账号和平台管理员能看到。
+      ` : ''}
+      ${state.enrollData ? `
+        <div class="copy-box">
+          <div class="row">
+            <b>客户端配置（一次性）</b>
+            <div class="actions-row">
+              <button class="btn small" data-copy="#enroll-config">复制 config.json</button>
+              <a class="btn small" href="${esc((core.downloadsUrl || '') + 'ops-agent-windows-amd64.zip')}" target="_blank" rel="noopener">Windows 安装包</a>
+              <a class="btn small" href="${esc((core.downloadsUrl || '') + 'ops-agent-linux-amd64.tar.gz')}" target="_blank" rel="noopener">Linux 安装包</a>
             </div>
           </div>
-        ` : ''}
-      </div>
+          <pre id="enroll-config" class="token-box mono" style="margin:0">${esc(JSON.stringify(state.enrollData.agentConfig, null, 2))}</pre>
+          <div class="muted small" style="margin-top:6px">
+            凭证有效期至 ${esc(fmtDate(state.enrollData.expiresAt))}；最多绑定 ${state.enrollData.maxClients ?? '不限'} 个客户端；安装后只有当前账号和平台管理员能看到。
+          </div>
+        </div>
+      ` : ''}
     </div>
 
     <div class="card">
@@ -480,6 +464,34 @@ function renderOverview() {
           </table>
         </div>
       ` : '<div class="muted small">暂无 MCP Key。</div>'}
+    </div>
+  `;
+}
+
+function renderSubscription() {
+  const ent = state.entitlement || {};
+  const caps = ent.capabilityDetails || [];
+  const enabledCaps = caps.filter((c) => c.enabled);
+  const expiryLine = ent.kind === 'admin'
+    ? '管理员拥有全部能力'
+    : ent.active
+      ? `到期时间：${fmtDate(ent.expiresAt)}（剩余 ${ent.daysLeft ?? '-'} 天）`
+      : '免费试用/订阅已过期，请购买订阅或使用兑换码开通。';
+  return `
+    <div class="page-head">
+      <div><h2>订阅</h2><p>查看当前订阅、使用兑换码开通，或选择套餐时长购买。</p></div>
+      <button class="btn" data-action="reload">刷新</button>
+    </div>
+
+    <div class="card">
+      <h3>当前订阅 ${statusBadge(ent)}</h3>
+      <div class="stat-line"><span class="k">套餐</span><b>${esc(ent.planName || '-')}</b></div>
+      <div class="stat-line"><span class="k">状态</span><span>${esc(ent.kind === 'admin' ? '平台管理员' : ent.kind === 'trial' ? '免费试用' : ent.kind === 'paid' ? '付费订阅' : '已过期')}</span></div>
+      <div class="stat-line"><span class="k">有效期</span><span>${esc(expiryLine)}</span></div>
+      <div class="stat-line"><span class="k">客户端额度</span><span>${ent.limits?.maxClients ?? '-'}</span></div>
+      <div class="stat-line"><span class="k">并发任务</span><span>${ent.limits?.maxConcurrentJobs ?? '-'}</span></div>
+      <div class="stat-line"><span class="k">已开通能力</span><span>${enabledCaps.length} / ${caps.length}</span></div>
+      ${ent.active ? '<div class="muted small" style="margin-top:10px">同套餐续费会从当前到期时间顺延。</div>' : ''}
     </div>
 
     <div class="card">
@@ -901,6 +913,7 @@ function renderAdminAudit() {
 
 function renderContent() {
   switch (state.activeTab) {
+    case 'subscription': return renderSubscription();
     case 'orders': return renderOrders();
     case 'admin-users': return renderAdminUsers();
     case 'admin-orders': return renderAdminOrders();
