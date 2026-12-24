@@ -4,52 +4,38 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
-const appJs = fs.readFileSync(path.join(ROOT, 'public', 'app.js'), 'utf8');
-const indexHtml = fs.readFileSync(path.join(ROOT, 'public', 'index.html'), 'utf8');
+const webSrc = path.join(ROOT, 'web', 'src');
 
-function mainViewIds() {
-  // .main 下所有 id 以 -view 结尾的 section，加上 #empty
-  const ids = new Set();
-  for (const m of indexHtml.matchAll(/id="([a-z0-9-]+-view)"/g)) ids.add(m[1]);
-  if (/id="empty"/.test(indexHtml)) ids.add('empty');
-  return [...ids].sort();
-}
-
-test('switchView 的 VIEWS 必须覆盖 index.html 里所有主视图', () => {
-  const match = appJs.match(/function switchView\(target\)[\s\S]*?const VIEWS = \[([^\]]+)\]/);
-  assert.ok(match, '找不到 switchView 里的 VIEWS 定义');
-  const declared = match[1]
-    .split(',')
-    .map((s) => s.trim().replace(/^['"]|['"]$/g, ''))
-    .filter(Boolean)
-    .sort();
-  const actual = mainViewIds();
-  assert.deepEqual(
-    declared,
-    actual,
-    `VIEWS 和实际的主视图不一致。\n声明: ${declared.join(', ')}\n实际: ${actual.join(', ')}\n` +
-      '新增视图时记得同时加进 switchView 的 VIEWS，否则会出现两个视图叠在一起。',
-  );
-});
-
-test('主视图只能通过 switchView 控制，不能手工逐个隐藏', () => {
-  // 允许出现的切换写法只有 switchView(...)
-  const forbidden = [];
-  for (const m of appJs.matchAll(/\$\('([a-z0-9-]+-view|empty)'\)\.classList\.(add|remove)\('hidden'\)/g)) {
-    forbidden.push(m[0]);
+test('前端模块注册表覆盖现有全部功能页面，且每个模块都有对应视图', () => {
+  const registry = fs.readFileSync(path.join(webSrc, 'modules', 'index.js'), 'utf8');
+  for (const id of ['clients', 'proxy', 'downloads', 'revoked', 'settings']) {
+    assert.match(registry, new RegExp(`id: '${id}'`), `模块注册表缺少 ${id}`);
   }
-  assert.deepEqual(
-    forbidden,
-    [],
-    `发现手工控制主视图可见性的代码，请改用 switchView()：\n  ${forbidden.join('\n  ')}\n` +
-      '手工隐藏漏一个就会两个视图叠加显示（已踩过两次：proxy-view、settings-view）。',
-  );
+  const views = fs.readdirSync(path.join(webSrc, 'views'));
+  for (const name of ['ClientsView', 'ProxyView', 'DownloadsView', 'RevokedView', 'SettingsView', 'LoginView']) {
+    assert.ok(views.includes(`${name}.vue`), `缺少视图 ${name}.vue`);
+  }
 });
 
-test('app.js / style.css 的版本号一致且带缓存戳', () => {
-  const appMatch = indexHtml.match(/app\.js\?v=([\w]+)/);
-  const cssMatch = indexHtml.match(/style\.css\?v=([\w]+)/);
-  assert.ok(appMatch, 'index.html 里 app.js 缺少 ?v= 缓存戳');
-  assert.ok(cssMatch, 'index.html 里 style.css 缺少 ?v= 缓存戳');
-  assert.equal(appMatch[1], cssMatch[1], 'app.js 和 style.css 的版本号应保持一致');
+test('前端使用相对资源路径，兼容 /ops/ 反代子路径', () => {
+  const viteConfig = fs.readFileSync(path.join(ROOT, 'web', 'vite.config.js'), 'utf8');
+  assert.match(viteConfig, /base:\s*'\.\/'/, 'Vite base 必须是相对路径 ./，否则子路径部署会白屏');
+  const indexHtml = fs.readFileSync(path.join(ROOT, 'web', 'index.html'), 'utf8');
+  assert.match(indexHtml, /<div id="app"><\/div>/);
+});
+
+test('Hub 静态托管 Vue 构建产物，并保留 /downloads 安装包地址', () => {
+  const server = fs.readFileSync(path.join(ROOT, 'src', 'hub', 'server.js'), 'utf8');
+  assert.match(server, /app\.use\('\/downloads',\s*express\.static\([^\)]*public['"],\s*'downloads'/);
+  assert.match(server, /express\.static\(path\.join\(PROJECT_ROOT,\s*'web',\s*'dist'\)/);
+  assert.match(server, /res\.sendFile\(path\.join\(PROJECT_ROOT,\s*'web',\s*'dist',\s*'index\.html'\)\)/);
+});
+
+test('页面布局具备顶栏、左侧菜单、右侧内容与内容区标签栏', () => {
+  const layout = fs.readFileSync(path.join(webSrc, 'components', 'layout', 'AppLayout.vue'), 'utf8');
+  assert.match(layout, /class="app-header"/);
+  assert.match(layout, /<a-layout-sider/);
+  assert.match(layout, /<a-menu/);
+  assert.match(layout, /class="page-tabs-bar"/);
+  assert.match(layout, /<router-view/);
 });

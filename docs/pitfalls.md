@@ -342,6 +342,8 @@ go version -m dist/agent/ops-agent-windows-amd64.exe   # 第一行必须是 go1.
 
 ---
 
+> 2026-12 起管理界面已迁移到 `web/`（Vue 3 + Ant Design Vue），旧 `public/app.js` / `style.css` / `index.html` 已删除。下面保留历史踩坑原因，当前规则以 `web/README.md` 为准：菜单/路由由 `web/src/modules/index.js` 生成，主内容由 `router-view` 切换，不再需要手写视图隐藏；带输入弹窗使用 `PromptModal.vue`（`a-modal` + 校验），不要用 `Modal.confirm` + `Promise.reject`。
+
 ## 9. 管理页面：主视图切换（已踩两次）
 
 **现象**：顶部导航切到某个页面，上一页的内容没消失，两个视图上下叠在一起。

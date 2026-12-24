@@ -651,13 +651,32 @@ ops-hub/
 │   ├── protocol.js          # message types, job states, cursor
 │   ├── store.js             # JSON state + JSONL audit
 │   └── commands/            # CLI commands
-├── public/                  # admin UI
+├── web/                     # 管理界面源码（Vue 3 + Ant Design Vue + Vite，构建到 web/dist）
+│   ├── src/
+│   │   ├── modules/         # 菜单/路由模块注册表（核心与可剥离功能模块）
+│   │   ├── views/           # 页面级视图
+│   │   ├── components/      # 布局、客户端、代理等可复用组件
+│   │   ├── api/             # HTTP / 上传下载封装
+│   │   ├── stores/          # 登录态、Hub 状态
+│   │   └── utils/           # 格式化、Clash、确认框等
+│   └── dist/                # 构建产物（容器内由 Hub 静态托管）
+├── public/downloads/        # Agent 安装包静态下载目录
 ├── agent/                   # Go agent (Windows/Linux)
 ├── scripts/                 # build/package/install
 ├── deploy/                  # Dockerfile, compose, nginx example
 ├── docs/                    # protocol, deploy, security, runbook
 └── tests/                   # Node tests + fake agent e2e
 ```
+
+### 管理界面开发
+
+```bash
+npm --prefix web install    # 首次安装前端依赖
+npm run web:build           # 构建到 web/dist
+npm run web:dev             # Vite 开发服务器（/api 代理到本地 7100）
+```
+
+新增功能模块：在 `web/src/modules/index.js` 注册 `id/title/path/icon/component` 即可自动生成左侧菜单、路由和顶部页面标签；`enabledModuleIds` 可控制只启用部分模块，核心功能不依赖额外模块。详见 `web/README.md`。
 
 ---
 

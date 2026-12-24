@@ -1,0 +1,302 @@
+:root {
+  --bg: #0f1419;
+  --panel: #171e26;
+  --panel-2: #1d2630;
+  --border: #2a3542;
+  --text: #d7e0ea;
+  --muted: #8494a7;
+  --accent: #3fb6ff;
+  --green: #3ddc97;
+  --red: #ff6b6b;
+  --yellow: #ffd166;
+  --scroll-thumb: #33404f;
+  --scroll-thumb-hover: #47596d;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#app {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  background: var(--bg);
+  color: var(--text);
+  font: 14px/1.5 -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Microsoft YaHei', 'PingFang SC',
+    sans-serif;
+}
+
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--scroll-thumb) transparent;
+}
+*::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+*::-webkit-scrollbar-thumb {
+  background: var(--scroll-thumb);
+  border-radius: 4px;
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+*::-webkit-scrollbar-thumb:hover {
+  background: var(--scroll-thumb-hover);
+  background-clip: content-box;
+}
+*::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+code {
+  font-family: 'JetBrains Mono', Consolas, 'Courier New', monospace;
+}
+
+.muted {
+  color: var(--muted);
+}
+.error {
+  color: var(--red);
+}
+.small-text {
+  font-size: 12px;
+}
+
+/* 登录页 */
+.login-page {
+  min-height: 100vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: radial-gradient(circle at 50% 30%, #17324a 0, var(--bg) 60%);
+  padding: 16px;
+}
+.login-card {
+  width: 360px;
+  max-width: 100%;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  box-shadow: 0 20px 60px rgba(0, 0, 0, 0.45);
+}
+.login-brand {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 20px;
+}
+.login-logo {
+  font-size: 32px;
+  color: var(--accent);
+}
+.login-brand h1 {
+  margin: 0 0 2px;
+  font-size: 22px;
+  color: var(--text);
+}
+.login-brand p {
+  margin: 0;
+  color: var(--muted);
+  font-size: 13px;
+}
+.login-error {
+  margin-bottom: 12px;
+}
+
+/* 主框架：顶栏 + 左菜单 + 右侧内容（内容顶部是页面标签栏） */
+.app-shell {
+  height: 100vh;
+  overflow: hidden;
+}
+.app-header {
+  height: 56px;
+  line-height: normal;
+  padding: 0 16px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  background: var(--panel) !important;
+  border-bottom: 1px solid var(--border);
+  flex: 0 0 56px;
+  z-index: 2;
+}
+.header-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.collapse-btn {
+  color: var(--muted) !important;
+}
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 700;
+  letter-spacing: 0.5px;
+  font-size: 16px;
+  color: var(--text);
+  white-space: nowrap;
+}
+.brand-icon {
+  color: var(--accent);
+  font-size: 20px;
+}
+.header-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: nowrap;
+}
+.hub-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--muted);
+  font-size: 13px;
+  white-space: nowrap;
+  margin-right: 4px;
+}
+.app-body {
+  flex: 1;
+  min-height: 0;
+}
+.app-sider {
+  background: var(--panel) !important;
+  border-right: 1px solid var(--border);
+}
+.app-sider .ant-layout-sider-children {
+  display: flex;
+  flex-direction: column;
+}
+.app-sider .ant-menu {
+  background: transparent !important;
+  border-inline-end: 0 !important;
+  padding-top: 6px;
+}
+.app-main-layout {
+  min-width: 0;
+  min-height: 0;
+  background: var(--bg) !important;
+}
+.page-tabs-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 12px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--border);
+  overflow-x: auto;
+  flex: 0 0 auto;
+  min-height: 42px;
+}
+.page-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--panel-2);
+  color: var(--muted);
+  cursor: pointer;
+  font-size: 12.5px;
+  white-space: nowrap;
+  transition: all 0.15s;
+}
+.page-tab:hover {
+  color: var(--text);
+  border-color: #3b4d60;
+}
+.page-tab.active {
+  color: var(--accent);
+  border-color: rgba(63, 182, 255, 0.5);
+  background: rgba(63, 182, 255, 0.12);
+}
+.page-tab-close {
+  font-size: 10px;
+  opacity: 0.65;
+  padding: 2px;
+  border-radius: 50%;
+}
+.page-tab-close:hover {
+  opacity: 1;
+  background: rgba(255, 255, 255, 0.1);
+}
+.app-content {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  background: var(--bg);
+}
+
+/* 普通页面容器 */
+.page-panel {
+  padding: 18px;
+}
+.page-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  margin-bottom: 16px;
+}
+.page-head h2 {
+  margin: 0 0 6px;
+  font-size: 20px;
+  color: var(--text);
+}
+.page-head p {
+  margin: 0;
+}
+.downloads-view {
+  max-width: 1080px;
+}
+
+/* 终端输出通用样式（终端面板 / 审计 / 文件预览） */
+.terminal-output {
+  margin: 0;
+  padding: 12px;
+  min-height: 300px;
+  max-height: 55vh;
+  overflow: auto;
+  background: #090d12;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--text);
+  font: 13px/1.45 'JetBrains Mono', Consolas, 'Courier New', monospace;
+}
+.terminal-output.small {
+  min-height: 240px;
+  max-height: 52vh;
+}
+
+/* 确认框 / 输入框弹层内容 */
+.confirm-message,
+.prompt-dialog-message {
+  white-space: pre-wrap;
+  line-height: 1.7;
+  color: var(--text);
+  margin-bottom: 12px;
+}
+
+/* Ant 组件细节修正 */
+.ant-card {
+  background: var(--panel);
+}
+.ant-table-wrapper .ant-table {
+  background: transparent;
+}
+.ant-tabs-top > .ant-tabs-nav::before {
+  border-bottom-color: var(--border);
+}

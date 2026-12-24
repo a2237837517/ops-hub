@@ -973,13 +973,15 @@ export async function startHub(config) {
   // MCP endpoint
   app.use(createMcpRouter({ config, gateway, jobs, files, store, logger, tunnels, socks5 }));
 
-  // 静态管理界面
-  app.use(express.static(path.join(PROJECT_ROOT, 'public'), { index: 'index.html' }));
+  // 静态管理界面（Vue + Ant Design Vue 构建产物，见 web/）
+  // 下载目录单独挂载，保留 /downloads/<安装包> 的旧地址。
+  app.use('/downloads', express.static(path.join(PROJECT_ROOT, 'public', 'downloads')));
+  app.use(express.static(path.join(PROJECT_ROOT, 'web', 'dist'), { index: 'index.html' }));
   app.get('*', (req, res, next) => {
     if (req.path.startsWith('/api') || req.path.startsWith('/mcp') || req.path === '/agent') {
       return next();
     }
-    res.sendFile(path.join(PROJECT_ROOT, 'public', 'index.html'));
+    res.sendFile(path.join(PROJECT_ROOT, 'web', 'dist', 'index.html'));
   });
 
   app.use((error, _req, res, _next) => {
