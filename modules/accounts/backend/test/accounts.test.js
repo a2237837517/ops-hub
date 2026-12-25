@@ -264,3 +264,20 @@ test('accounts module: disabled user, password reset and plan editing', async (t
   assert.equal(settings.data.settings.trialDays, 3);
   assert.equal(settings.data.settings.tokenTtlSec, 120);
 });
+
+test('accounts module: public marketing page is served without login and linked from login page', async (t) => {
+  const { base } = await startApp(t);
+  const res = await fetch(`${base}/marketing`);
+  assert.equal(res.status, 200);
+  assert.match(res.headers.get('content-type') || '', /text\/html/);
+  const html = await res.text();
+  assert.match(html, /账号中心/);
+  assert.match(html, /套餐价格/);
+  assert.match(html, /api\/plans/);
+  assert.match(html, /Windows/);
+  assert.ok(!html.includes('Ops Hub'));
+  const direct = await fetch(`${base}/marketing.html`);
+  assert.equal(direct.status, 200);
+  const appJs = await (await fetch(`${base}/app.js`)).text();
+  assert.match(appJs, /href="\.\/marketing"/);
+});

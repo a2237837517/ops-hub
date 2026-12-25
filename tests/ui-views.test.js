@@ -67,6 +67,27 @@ test('登录失败不会触发页面切换/重绘跳动', () => {
   assert.match(accounts, /id="login-error"/);
 });
 
+test('登录页注册入口改为次级小按钮，并提供公开营销页入口', () => {
+  const accounts = fs.readFileSync(path.join(ROOT, 'modules', 'accounts', 'frontend', 'app.js'), 'utf8');
+  const start = accounts.indexOf('function renderLogin()');
+  const end = accounts.indexOf('function navButton(', start);
+  assert.ok(start > 0 && end > start);
+  const login = accounts.slice(start, end);
+  assert.match(login, /login-extra-row/);
+  assert.match(login, /btn small login-alt-btn/);
+  assert.match(login, /href="\.\/marketing" target="_blank" rel="noopener"/);
+  assert.match(login, /查看产品介绍/);
+  assert.doesNotMatch(login, /style="flex:1;justify-content:center">注册/);
+  assert.match(accounts, /get\('register'\) === '1'[\s\S]{0,80}state\.authMode = 'register'/);
+  const css = fs.readFileSync(path.join(ROOT, 'modules', 'accounts', 'frontend', 'styles.css'), 'utf8');
+  assert.match(css, /\.login-extra-row \{/);
+  assert.match(css, /\.login-alt-btn \{/);
+  const marketing = fs.readFileSync(path.join(ROOT, 'modules', 'accounts', 'frontend', 'marketing.html'), 'utf8');
+  assert.match(marketing, /账号中心/);
+  assert.match(marketing, /api\/plans/);
+  assert.ok(!marketing.includes('Ops Hub'));
+});
+
 test('账号中心概览与订阅分为两个独立页面', () => {
   const accounts = fs.readFileSync(path.join(ROOT, 'modules', 'accounts', 'frontend', 'app.js'), 'utf8');
   assert.match(accounts, /navButton\('overview', '概览'\)/);

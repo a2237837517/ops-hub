@@ -312,6 +312,9 @@ async function refreshAdminData(tab) {
 
 async function boot() {
   await loadAuthConfig();
+  if (state.authConfig.registrationEnabled && new URLSearchParams(location.search).get('register') === '1') {
+    state.authMode = 'register';
+  }
   try {
     await refreshMe();
     await loadBase();
@@ -388,13 +391,11 @@ function renderLogin() {
             <p>客户端查看、订阅与能力授权</p>
           </div>
         </div>
-        ${regEnabled ? `
-          <div style="display:flex;gap:8px;margin-bottom:16px">
-            <button type="button" class="btn ${mode === 'login' ? 'primary' : ''}" data-auth-mode="login" style="flex:1;justify-content:center">登录</button>
-            <button type="button" class="btn ${mode === 'register' ? 'primary' : ''}" data-auth-mode="register" style="flex:1;justify-content:center">注册</button>
-          </div>
-        ` : ''}
         ${mode === 'register' ? registerForm : loginForm}
+        <div class="login-extra-row">
+          ${regEnabled ? `<button type="button" class="btn small login-alt-btn" data-auth-mode="${mode === 'register' ? 'login' : 'register'}">${mode === 'register' ? '返回登录' : '注册账号'}</button>` : '<span></span>'}
+          <a class="login-marketing-link" href="./marketing" target="_blank" rel="noopener">查看产品介绍 →</a>
+        </div>
         <p class="muted small" style="margin:14px 0 0;line-height:1.6">
           账号由管理员创建${regEnabled ? '，也可以使用邮箱验证码自助注册（注册后邮箱即用户名）' : ''}。登录后可在「我的客户端」查看并管理自己的客户端。
         </p>

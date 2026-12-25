@@ -19,6 +19,11 @@ a:hover { text-decoration: underline; }
 .boot { min-height: 100vh; display: grid; place-items: center; color: var(--muted); }
 .login-wrap { min-height: 100vh; display: grid; place-items: center; padding: 20px; background: radial-gradient(circle at 20% 15%, #162a3d 0, transparent 45%), var(--bg); }
 .login-card { width: min(420px, 100%); background: var(--panel); border: 1px solid var(--border); border-radius: 16px; padding: 28px; box-shadow: 0 20px 60px rgba(0,0,0,.35); }
+.login-extra-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 14px; }
+.login-alt-btn { padding: 3px 9px; font-size: 12px; color: var(--muted); background: transparent; }
+.login-alt-btn:hover { color: var(--text); border-color: #3d5268; }
+.login-marketing-link { font-size: 12px; color: var(--muted); }
+.login-marketing-link:hover { color: var(--accent); text-decoration: none; }
 .brand { display: flex; align-items: center; gap: 12px; margin-bottom: 20px; }
 .brand-logo { width: 44px; height: 44px; border-radius: 12px; background: linear-gradient(135deg, #1d7fb8, #3fb6ff); display: grid; place-items: center; font-size: 22px; font-weight: 800; color: #041018; }
 .brand h1 { font-size: 20px; margin: 0; }

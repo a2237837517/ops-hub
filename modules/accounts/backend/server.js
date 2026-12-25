@@ -1416,6 +1416,11 @@ export function createAccountsServer({ config, logger = console }) {
       sendJson(res, 426, { success: false, message: '需要 WebSocket 升级连接' });
       return;
     }
+    // 无授权营销页：无需登录即可访问，登录页的“查看产品介绍”会打开这里。
+    if (pathname === '/marketing' || pathname === '/marketing/') {
+      serveStatic(req, res, '/marketing.html');
+      return;
+    }
     if (pathname !== '/health' && !pathname.startsWith('/api/')) {
       serveStatic(req, res, pathname);
       return;
