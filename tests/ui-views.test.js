@@ -130,6 +130,27 @@ test('账号中心邮箱注册直接使用邮箱作为用户名，只需验证�
   assert.match(service, /const username = validateUsername\(email\)/);
 });
 
+test('账号中心提供简明分步骤使用教程页面', () => {
+  const accounts = fs.readFileSync(path.join(ROOT, 'modules', 'accounts', 'frontend', 'app.js'), 'utf8');
+  assert.match(accounts, /navButton\('guide', '使用教程'\)/);
+  assert.match(accounts, /case 'guide': return renderGuide\(\)/);
+  const start = accounts.indexOf('function renderGuide()');
+  const end = accounts.indexOf('function hasCapability(', start);
+  assert.ok(start > 0 && end > start);
+  const guide = accounts.slice(start, end);
+  assert.match(guide, /注册并登录/);
+  assert.match(guide, /邮箱就是登录用户名/);
+  assert.match(guide, /下载 Windows 专属安装包/);
+  assert.match(guide, /install\.bat/);
+  assert.match(guide, /install-linux\.sh/);
+  assert.match(guide, /生成 MCP Key/);
+  assert.match(guide, /accounts\/mcp/);
+  assert.match(guide, /使用记录/);
+  const css = fs.readFileSync(path.join(ROOT, 'modules', 'accounts', 'frontend', 'styles.css'), 'utf8');
+  assert.match(css, /\.guide-steps \{/);
+  assert.match(css, /\.guide-step-num \{/);
+});
+
 test('账号中心我的客户端页面只展示在线与使用记录，文件和远程命令仅保留接口', () => {
   const accounts = fs.readFileSync(path.join(ROOT, 'modules', 'accounts', 'frontend', 'app.js'), 'utf8');
   assert.match(accounts, /使用记录/);

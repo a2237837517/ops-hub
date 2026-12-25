@@ -395,6 +395,7 @@ function renderNav() {
       ${navButton('clients', '我的客户端')}
       ${navButton('subscription', '订阅')}
       ${navButton('orders', '我的订单')}
+      ${navButton('guide', '使用教程')}
       ${admin ? '<div class="nav-sep"></div>' : ''}
       ${admin ? navButton('admin-users', '用户管理') : ''}
       ${admin ? navButton('admin-orders', '订单管理') : ''}
@@ -512,6 +513,65 @@ function renderOverview() {
           </table>
         </div>
       ` : '<div class="muted small">暂无 MCP Key。</div>'}
+    </div>
+  `;
+}
+
+function renderGuide() {
+  const steps = [
+    {
+      title: '注册并登录',
+      body: '<p>注册时填写邮箱，<b>邮箱就是登录用户名</b>；输入邮箱验证码、密码和重复密码即可注册并自动登录。</p>',
+    },
+    {
+      title: '下载并安装客户端',
+      body: `
+        <p>在「概览」点 <b>下载 Windows 专属安装包</b> 或 <b>下载 Linux 专属安装包</b>。每台机器单独下载一次，安装包内含账号凭证，不要转发。</p>
+        <ul>
+          <li>Windows：解压后右键 <code>install.bat</code>，选择「以管理员身份运行」。</li>
+          <li>Linux：解压后执行 <code>sudo ./install-linux.sh</code>。</li>
+        </ul>
+        <p>安装后打开「我的客户端」，对应机器显示 <span class="badge green">在线</span> 即成功。</p>
+      `,
+    },
+    {
+      title: '开通或续费订阅',
+      body: '<p>在「订阅」选择套餐和时长，用微信扫码并按弹窗金额付款即可自动开通；也可使用兑换码开通。到期前续费会从当前到期时间顺延。</p>',
+    },
+    {
+      title: '连接 AI（MCP）',
+      body: `
+        <p>在「概览」→「MCP 接口」点 <b>生成 MCP Key</b>（只显示一次，先复制保存），把生成的配置 JSON 填到 Claude / OpenCode 等 MCP 客户端。</p>
+        <ul>
+          <li>MCP 地址：<code>https://accounts.example.com/accounts/mcp</code></li>
+          <li>请求头：<code>Authorization: Bearer &lt;MCP Key&gt;</code></li>
+        </ul>
+      `,
+    },
+    {
+      title: '查看在线状态与使用记录',
+      body: '<p>AI 通过 MCP 操作当前账号名下的客户端后，在「我的客户端」可查看在线状态、最后在线时间和「使用记录」；版本落后时点「升级」即可。</p>',
+    },
+  ];
+  return `
+    <div class="page-head">
+      <div><h2>使用教程</h2><p>按顺序完成以下步骤即可。</p></div>
+    </div>
+    <div class="card guide-card">
+      <ol class="guide-steps">
+        ${steps.map((step, index) => `
+          <li class="guide-step">
+            <span class="guide-step-num">${index + 1}</span>
+            <div class="guide-step-body">
+              <h3>${esc(step.title)}</h3>
+              ${step.body}
+            </div>
+          </li>
+        `).join('')}
+      </ol>
+      <div class="guide-note">
+        <b>离线排查：</b>确认安装脚本以管理员/Root 运行，机器可出站访问 443 端口；仍不在线时重新下载当前账号的专属安装包覆盖安装。
+      </div>
     </div>
   `;
 }
@@ -1277,6 +1337,7 @@ function renderAdminAudit() {
 
 function renderContent() {
   switch (state.activeTab) {
+    case 'guide': return renderGuide();
     case 'clients': return renderClients();
     case 'subscription': return renderSubscription();
     case 'orders': return renderOrders();
