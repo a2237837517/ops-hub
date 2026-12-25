@@ -13,7 +13,7 @@ Ops Hub 原本是单管理员工具的模型：核心使用 `adminToken` / `mcpT
 5. 所有订阅/能力变更统一记录，可追溯来源；
 6. 客户专属客户端安装包（内嵌绑定当前账号的注册配置）和手动注册配置；
 7. 用户级 MCP Key 与统一 MCP 网关，普通用户只看到自己的客户端，管理员专属工具对普通用户隐藏；
-8. **客户侧不暴露真实核心域名/IP**：Agent WebSocket、MCP 网关、安装包下载、运维面板入口全部走账号中心域名。
+8. **客户侧不暴露真实核心域名/IP**：Agent WebSocket、MCP 网关、客户端控制台、安装包下载全部走账号中心域名；账号中心自带「我的客户端」页面，不跳转/不代理核心 Ops Hub 面板。
 
 ### 非目标与约束
 
@@ -55,14 +55,14 @@ Ops Hub 原本是单管理员工具的模型：核心使用 `adminToken` / `mcpT
 
 | 路径 | 职责 |
 |---|---|
-| `modules/accounts/backend/server.js` | HTTP 路由、会话/管理员鉴权、MCP 网关反代、Agent WebSocket 反代、`/ops` 和 `/downloads` 反向代理、静态前端托管 |
+| `modules/accounts/backend/server.js` | HTTP 路由、会话/管理员鉴权、MCP 网关反代、Agent WebSocket 反代、`/api/console` 客户端控制台 API 代理、`/downloads` 反向代理、静态前端托管；旧 `/ops` 入口回落到账号中心 |
 | `modules/accounts/backend/service.js` | 用户/注册/套餐/订单/订阅/权益/兑换码/MCP Key/系统设置等业务逻辑 |
 | `modules/accounts/backend/store.js` | JSON 原子存储（`accounts.json`）与审计日志（`audit.jsonl`） |
 | `modules/accounts/backend/security.js` | scrypt 密码哈希、Ed25519 密钥加载与 compact token 签发/验签 |
 | `modules/accounts/backend/mailer.js` | 零依赖 SMTP 客户端（SSL/STARTTLS），发送验证码和测试邮件 |
 | `modules/accounts/backend/wechat-pay.js` | 微信支付 APIv3：请求签名、Native 下单、查单、回调验签、AES-256-GCM 解密 |
 | `modules/accounts/backend/agent-package.js` | 用户专属安装包：拉取/缓存源包、注入 `config.json`、私有链接与过期清理 |
-| `modules/accounts/backend/public-urls.js` | 生成客户侧公开 URL（agent/downloads/ops），隐藏真实上游地址 |
+| `modules/accounts/backend/public-urls.js` | 生成客户侧公开 URL（agent/downloads），隐藏真实上游地址 |
 | `modules/accounts/backend/catalog.js` | 能力目录、时长目录、默认套餐定义 |
 | `modules/accounts/backend/config.js` | 默认配置、配置加载 |
 | `modules/accounts/frontend/` | SPA：登录/注册、概览、订阅、我的订单、用户/订单/套餐/兑换码/系统设置/审计管理 |
@@ -214,14 +214,15 @@ POST /api/orders
 2. 否则从 `mcpGateway.publicUrl`（如 `https://accounts.example.com/accounts/mcp`）去掉 `/mcp` 得到 `https://accounts.example.com/accounts/`；
 3. 否则回退请求的 `X-Forwarded-Proto` + `Host`（仅作为开发/测试兜底）。
 
-由此生成：`agentUrl=wss://<base>/agent`、`downloadsUrl=<base>/downloads/`、`opsUiUrl=<base>/ops/`；可用 `core.publicAgentUrl`/`publicDownloadsUrl`/`publicOpsUiUrl` 覆盖。所有这些 URL 只出现在客户可见接口中；真实上游地址只保存在 `config.core.*`、`mcpGateway.upstream*` 和服务端配置/管理员系统设置里。
+由此生成：`agentUrl=wss://<base>/agent`、`downloadsUrl=<base>/downloads/`；可用 `core.publicAgentUrl`/`publicDownloadsUrl` 覆盖。所有这些 URL 只出现在客户可见接口中；真实上游地址只保存在 `config.core.*`、`mcpGateway.upstream*` 和服务端配置/管理员系统设置里。
 
 | 客户入口 | 后端处理 | 上游转发 |
 |---|---|---|
 | `wss://<账号域名>/accounts/agent` | `server.on('upgrade')` → `proxyAgentUpgrade` | TLS 连接真实核心 `core.agentUrl` 域名，可指定真实 IP（`mcpGateway.upstreamDomain/upstreamIp` 匹配时用 IP lookup），Host/SNI 使用真实域名；透传 WebSocket 帧 |
 | `https://<账号域名>/accounts/mcp` | `handleMcpGateway` | 每次请求签发短期 capability token，转发 JSON-RPC/SSE 到真实 MCP 路径，支持 IP 直连 |
 | `https://<账号域名>/accounts/downloads/*` | `proxyCoreHttp` | 转发到真实核心下载目录，保留上游 Host，重写重定向到账号路径 |
-| `https://<账号域名>/accounts/ops/*` | `proxyCoreHttp` | 转发到真实核心运维面板及 API，保持相对资源/API 可用 |
+| `https://<账号域名>/accounts/api/console/*` | `proxyCoreConsole`（白名单） | 校验账号中心登录会话 → 签发用户 capability token → 转发核心 `/api/*`；不透传账号 Cookie，管理接口不开放 |
+| `https://<账号域名>/accounts/ops*` | 302 回落 | 不再代理核心面板静态资源或登录凭证，统一回账号中心自己的「我的客户端」页面 |
 | `https://<账号域名>/accounts/api/downloads/private/...` | 本地静态流式返回 | 不经过上游，文件存于 `data/agent-packages/<token>/` |
 
 nginx 关键配置（`/etc/nginx/sites-enabled/accounts.example.com.conf` 的 `server` 块中，位于现有 `/accounts/` 之前）：
@@ -242,7 +243,7 @@ location = /accounts/agent {
 }
 ```
 
-现有 `location ^~ /accounts/` 仍负责普通 HTTP 请求（含 `/accounts/ops/`、`/accounts/downloads/`、`/accounts/mcp`）；长连接只走上面的 WebSocket location。
+现有 `location ^~ /accounts/` 仍负责普通 HTTP 请求（含 `/accounts/api/console/`、`/accounts/downloads/`、`/accounts/mcp`）；长连接只走上面的 WebSocket location。
 
 ### 7.3 Agent 注册流程
 
@@ -310,7 +311,7 @@ location = /accounts/agent {
 `config.json` 主要字段：
 
 - `auth`：`issuer` / `audience` / `sessionTtlSec` / `tokenTtlSec` / `enrollmentTtlSec`；需与核心 `accounts` 配置一致；
-- `core`：真实上游 `agentUrl` / `opsUiUrl` / `downloadsUrl`（仅服务端使用），可选 `publicBaseUrl`、`publicAgentUrl`、`publicDownloadsUrl`、`publicOpsUiUrl` 覆盖公开地址；`packageSourceDir` 可用于离线源包目录（测试/本地）；
+- `core`：真实上游 `agentUrl` / `downloadsUrl`（仅服务端使用），以及内部核心 API 基地址 `opsUiUrl`（仅服务端用于 `/api/console/*` 代理，不对外返回）；可选 `publicBaseUrl`、`publicAgentUrl`、`publicDownloadsUrl` 覆盖公开地址；`packageSourceDir` 可用于离线源包目录（测试/本地）；
 - `mcpGateway`：上游真实地址与公开 MCP 地址、Key 最长有效期；
 - `registration` / `email` / `wechatPay`：注册开关、SMTP、微信支付参数；
 - `bootstrapAdmin`：首个管理员（密码为空时生成随机初始密码写入文件）；
@@ -320,13 +321,13 @@ location = /accounts/agent {
 ## 10. 前端设计
 
 - 静态 SPA，零构建依赖（`index.html` + `app.js` + `styles.css` + vendored `qrcode.js`），所有接口走相对 `./api/...`，适配任意反代子路径；
-- 导航（普通用户）：**概览**（运维访问凭证/客户端安装、我的能力、MCP 接口）、**订阅**（当前订阅、兑换码、套餐购买）、**我的订单**（订单列表 + 订阅与开通记录）；
+- 导航（普通用户）：**概览**（客户端安装、我的能力、MCP 接口）、**我的客户端**（独立的客户端列表/详情、升级下发、远程命令、文件、任务记录；不跳转核心 Ops Hub 面板）、**订阅**（当前订阅、兑换码、套餐购买）、**我的订单**（订单列表 + 订阅与开通记录）；
 - 导航（管理员）：概览、订阅、我的订单、用户管理、订单管理、套餐管理、兑换码、系统设置、审计日志；
 - 登录失败不整页重绘，保留输入框和焦点并原位显示错误（`#login-error` 预留高度，避免跳动）；
 - 订阅页/订单页根据 `wechatPayConfigured` 显示不同提示：已配置显示扫码支付说明；未配置显示线下收款/等待管理员确认，管理员额外提供「去配置微信支付」快捷按钮；
 - MCP Key 创建后仅展示一次，提供复制客户端配置 JSON/复制 Key/撤销；订单页可「打开支付码」/「刷新状态」，微信二维码弹窗自动轮询查单；
 - 概览页的 Windows/Linux 专属安装包按钮调用 `POST /api/agent-package` 后触发浏览器下载；
-- 概览与订阅拆分为两个独立页面，避免购买/兑换码与状态信息混在一起。
+- 概览与订阅拆分为两个独立页面，避免购买/兑换码与状态信息混在一起；「我的客户端」为账号中心独立页面，客户端控制台 API 走 `/api/console/*`，不再从 `/accounts/ops/` 加载/跳转核心 Ops Hub UI。
 
 ## 11. 安全与可靠性考虑
 
@@ -351,9 +352,9 @@ location = /accounts/agent {
   - 微信支付 Mock：Native 下单签名、回调验签/解密/金额校验、重复回调幂等、主动查单/同步、预支付过期自动替换；
   - MCP 网关：隐藏上游域名/IP、IP 直连 + 域名 Host/SNI、每次请求转发用户能力凭证、Key 撤销/过期、网关禁用 503；
   - 专属安装包：Linux tar / Windows zip 内嵌绑定用户 `ownerId` 的 `config.json`、私有下载、源包缓存、非法链接 404；
-  - 公开 URL 隐藏与反代：`/api/me`、`/api/plans`、`/api/token`、`/api/enrollment-token`、`/api/agent-package` 不泄露真实域名/IP；`/ops` HTTP、`/downloads` 与 `/agent` WebSocket 经账号网关转发且上游 Host 正确；
+  - 公开 URL 隐藏与客户端控制台：`/api/me`、`/api/plans`、`/api/token`、`/api/enrollment-token`、`/api/agent-package` 不泄露真实域名/IP；旧 `/ops` 仅回落账号中心且不加载核心 UI；`/api/console/*` 注入签名能力凭证、过滤管理接口、不透传 Cookie；`/downloads` 与 `/agent` WebSocket 仍经账号网关转发且上游 Host 正确；
 - 核心侧 `tests/accounts-contract.test.js`：签名能力/安装 token 验签、ownerId 隔离、maxClients、一次性 jti、MCP 工具按能力过滤、客户端/任务隔离、旧 token 兼容；
-- 浏览器级手工验证：登录失败不跳动；概览/订阅/订单/管理页无 JS 报错；本地 Mock 微信完整走通「点击订阅→弹出 240×240 二维码→刷新状态→支付成功自动开通→生成微信支付记录」；线上实测专属安装包 config、Agent WebSocket 网关握手、MCP 工具列表隐藏管理工具/撤销 Key 401、运维面板所有请求只到账号域名；
+- 浏览器级手工验证：登录失败不跳动；概览/我的客户端/订阅/订单/管理页无 JS 报错；本地 Mock 微信完整走通「点击订阅→弹出 240×240 二维码→刷新状态→支付成功自动开通→生成微信支付记录」；线上实测专属安装包 config、Agent WebSocket 网关握手、MCP 工具列表隐藏管理工具/撤销 Key 401、客户端控制台所有请求只到账号域名；
 - 运行：根目录 `npm test`（覆盖 shared/server-ops/accounts 等），账号模块 `cd modules/accounts/backend && node --test test/*.test.js`，语法检查 `npm run check`。
 
 ## 13. 已知限制与后续扩展

@@ -70,7 +70,6 @@ const DEFAULTS = {
     packageSourceDir: '',
     publicBaseUrl: '',
     publicAgentUrl: '',
-    publicOpsUiUrl: '',
     publicDownloadsUrl: '',
   },
   bootstrapAdmin: {

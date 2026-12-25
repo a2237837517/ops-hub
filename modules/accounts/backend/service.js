@@ -636,7 +636,7 @@ export class AccountsService {
       jti: randomId('cap'),
     };
     const token = signCompactToken(payload, this.keys.privateKey);
-    this.store.audit('token.issue', { userId: user.id, kind, exp });
+    if (!options.silent) this.store.audit('token.issue', { userId: user.id, kind, exp });
     return {
       token,
       expiresAt: new Date(exp * 1000).toISOString(),

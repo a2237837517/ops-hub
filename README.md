@@ -607,7 +607,7 @@ Log/file content is treated as **untrusted data**. Tool descriptions warn the mo
 - Signed enrollment tokens bind a client to a user `ownerId`; ordinary users only see their own clients, while the platform admin still sees everything.
 - Enable it in the core config with `accounts.enabled=true` + the accounts public key; when disabled the core behaves exactly as before.
 
-See [modules/accounts/docs/api.md](modules/accounts/docs/api.md) for the API reference and [modules/accounts/docs/design.md](modules/accounts/docs/design.md) for architecture/design details (also indexed in `modules/accounts/README.md`).
+See [modules/accounts/docs/api.md](modules/accounts/docs/api.md) for the API reference and [modules/accounts/docs/design.md](modules/accounts/docs/design.md) for architecture/design details (also indexed in `modules/accounts/README.md`). The customer side is a standalone account-center UI (own client page included) and does not proxy or jump to the core Ops Hub panel.
 
 ## Security Model
 

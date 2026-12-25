@@ -112,7 +112,8 @@ node index.js --config ../config.json
 - 收费：管理员手动确认订单；兑换码；微信支付 Native 扫码（填入 AppID/商户号/APIv3Key/商户私钥/平台证书后自动启用，回调 `/accounts/api/payments/wechat/notify`）；重复点击订阅复用待支付订单
 - 订阅：付费自动开通/顺延；到期自动降级；管理员手动开通/延期；所有开通/变更来源（试用/管理员/订单/微信/兑换码/免费）统一写入订阅记录
 - 客户端：下载已写入绑定当前账号配置的专属安装包（Windows/Linux）；或使用一次性签名注册凭证，绑定 `ownerId`，受套餐 `maxClients` 限制；Agent WebSocket 走账号中心网关 `/accounts/agent`
-- 隐藏真实上游：客户侧 Agent 连接、MCP 网关、下载、运维面板全部走账号中心 `/accounts/...`；真实核心域名/IP 只在服务端配置和管理员设置中
+- 独立客户端页面：账号中心自带「我的客户端」页面（客户端列表/详情、升级、远程命令、文件、任务记录），普通用户只看到自己名下的客户端；**不跳转到核心 Ops Hub 面板**
+- 隐藏真实上游：客户侧 Agent 连接、MCP 网关、客户端控制台、下载全部走账号中心 `/accounts/...`；真实核心域名/IP 只在服务端配置和管理员设置中
 - MCP 接口：账号中心统一网关 `/accounts/mcp`，按用户生成可撤销 MCP Key，Key 跟随订阅到期并可设最长有效期；核心按用户能力过滤工具并只返回本人客户端/任务
 - 审计：登录、注册、用户/订单/套餐/设置/MCP Key/安装包/订阅操作写 `audit.jsonl`
 
@@ -124,7 +125,9 @@ node index.js --config ../config.json
 
 登录用户：`GET /api/me`、`POST /api/token`、`POST /api/agent-package`、`POST /api/enrollment-token`、`GET /api/subscription-records`、`GET/POST /api/orders`、`GET /api/orders/:id`、`POST /api/orders/:id/sync`、`POST /api/redeem`、`GET/POST /api/mcp-keys`、`POST /api/mcp-keys/:id/revoke`
 
-网关/代理：`POST/GET/DELETE /accounts/mcp`（MCP Key）、`wss://<账号域名>/accounts/agent`（Agent WebSocket）、`GET /accounts/downloads/*`（安装包代理）、`/accounts/ops/*`（运维面板代理）
+登录用户客户端控制台：`GET/PATCH/DELETE /api/console/clients*`、`POST /api/console/clients/:id/exec`、`POST /api/console/clients/:id/upgrade`、`GET/POST/DELETE /api/console/clients/:id/files*`、`GET/POST /api/console/jobs*`（账号中心后端注入签名能力凭证转核心 API，核心按 `ownerId`/能力隔离）
+
+网关/代理：`POST/GET/DELETE /accounts/mcp`（MCP Key）、`wss://<账号域名>/accounts/agent`（Agent WebSocket）、`GET /accounts/downloads/*`（安装包代理）、`/api/console/*`（客户端页面 API 代理）；旧 `/accounts/ops*` 入口不再代理核心面板，回落到账号中心
 
 管理员：`/api/admin/users*`、`/api/admin/orders*`、`/api/admin/subscription-records`、`/api/admin/plans*`、`/api/admin/redemption-codes*`、`/api/admin/settings`、`/api/admin/test-email`、`/api/admin/audit`
 

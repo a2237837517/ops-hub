@@ -793,7 +793,7 @@ test('user-bound agent package embeds signed owner config and downloads privatel
 });
 
 
-test('public URLs hide upstream core domain and /accounts proxies ops HTTP, downloads and agent WebSocket', async (t) => {
+test('customer side hides upstream core domain, serves its own client console API, and keeps downloads/agent gateway', async (t) => {
   const upstreamHost = 'mcp.upstream.internal';
   const downloadsRoot = path.resolve(import.meta.dirname, '../../../../public/downloads');
   const seenHosts = [];
@@ -801,20 +801,31 @@ test('public URLs hide upstream core domain and /accounts proxies ops HTTP, down
     let raw = '';
     req.on('data', (c) => { raw += c; });
     req.on('end', () => {
-      seenHosts.push({ url: req.url, host: req.headers.host, method: req.method });
-      if (req.url === '/ops/') {
-        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-        res.end('<html><body>ops-ui</body></html>');
+      seenHosts.push({
+        url: req.url,
+        host: req.headers.host,
+        method: req.method,
+        auth: req.headers.authorization || '',
+        cookie: req.headers.cookie || '',
+      });
+      if (req.url === '/ops/api/clients' && req.method === 'GET') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          success: true,
+          clients: [{ id: 'client-1', ownerId: 'usr_test' }],
+          host: req.headers.host,
+          proto: req.headers['x-forwarded-proto'],
+        }));
         return;
       }
-      if (req.url === '/ops/api/health') {
+      if (req.url === '/ops/api/clients/client-1/exec' && req.method === 'POST') {
         res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ success: true, host: req.headers.host, proto: req.headers['x-forwarded-proto'] }));
-        return;
-      }
-      if (req.url === '/ops/api/echo' && req.method === 'POST') {
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ success: true, body: JSON.parse(raw || '{}') }));
+        res.end(JSON.stringify({
+          success: true,
+          body: JSON.parse(raw || '{}'),
+          host: req.headers.host,
+          auth: req.headers.authorization || '',
+        }));
         return;
       }
       if (req.url === '/downloads/ops-agent-linux-amd64.tar.gz') {
@@ -873,8 +884,8 @@ test('public URLs hide upstream core domain and /accounts proxies ops HTTP, down
   const plans = await call(base, '/api/plans');
   assert.equal(plans.status, 200);
   assert.equal(plans.data.core.agentUrl, 'wss://accounts.example.com/accounts/agent');
-  assert.equal(plans.data.core.opsUiUrl, 'https://accounts.example.com/accounts/ops/');
   assert.equal(plans.data.core.downloadsUrl, 'https://accounts.example.com/accounts/downloads/');
+  assert.equal('opsUiUrl' in plans.data.core, false);
   assert.ok(!JSON.stringify(plans.data).includes(upstreamHost));
   assert.ok(!JSON.stringify(plans.data).includes('127.0.0.1'));
 
@@ -883,12 +894,13 @@ test('public URLs hide upstream core domain and /accounts proxies ops HTTP, down
 
   const me = await call(base, '/api/me', { token: user.token });
   assert.equal(me.data.core.agentUrl, 'wss://accounts.example.com/accounts/agent');
+  assert.equal('opsUiUrl' in me.data.core, false);
   assert.ok(!JSON.stringify(me.data).includes(upstreamHost));
 
   const tokenRes = await call(base, '/api/token', { method: 'POST', token: user.token, body: {} });
   assert.equal(tokenRes.status, 200);
-  assert.equal(tokenRes.data.opsUiUrl, 'https://accounts.example.com/accounts/ops/');
-  assert.match(tokenRes.data.launchUrl, /^https:\/\/www\.atsa\.cc\/accounts\/ops\/\?token=/);
+  assert.equal('opsUiUrl' in tokenRes.data, false);
+  assert.equal('launchUrl' in tokenRes.data, false);
   assert.ok(!JSON.stringify(tokenRes.data).includes(upstreamHost));
 
   const enroll = await call(base, '/api/enrollment-token', { method: 'POST', token: user.token, body: {} });
@@ -906,25 +918,64 @@ test('public URLs hide upstream core domain and /accounts proxies ops HTTP, down
   assert.equal(pkg.status, 200, JSON.stringify(pkg.data));
   assert.ok(!JSON.stringify(pkg.data).includes(upstreamHost));
 
-  // HTTP proxy: /accounts/ops and /accounts/downloads hit upstream with real Host header
-  const opsPage = await fetch(`${base}/ops/`);
-  assert.equal(opsPage.status, 200);
-  assert.match(await opsPage.text(), /ops-ui/);
-  const health = await fetch(`${base}/ops/api/health`);
-  const healthJson = await health.json();
-  assert.equal(healthJson.host, `${upstreamHost}:${upstreamPort}`);
-  assert.equal(healthJson.proto, 'http');
-  const echo = await fetch(`${base}/ops/api/echo`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ hello: 'world' }),
+  // 旧的 /ops 面板入口不再代理核心 UI，统一回到账号中心自己的客户端页面
+  const opsPage = await fetch(`${base}/ops/`, { redirect: 'manual' });
+  assert.equal(opsPage.status, 302);
+  const opsLocation = opsPage.headers.get('location') || '';
+  assert.match(opsLocation, /^https:\/\/www\.atsa\.cc\/accounts\/$/);
+  assert.ok(!opsLocation.includes(upstreamHost));
+  assert.ok(!seenHosts.some((item) => item.url === '/ops/'));
+
+  // 账号中心自己的客户端页面通过 /api/console/* 代理核心 API：注入签名能力凭证、不透传账号 Cookie
+  const consoleClientsRes = await fetch(`${base}/api/console/clients`, {
+    headers: { Cookie: `ops_accounts_session=${user.token}` },
   });
-  assert.deepEqual((await echo.json()).body, { hello: 'world' });
+  assert.equal(consoleClientsRes.status, 200);
+  const consoleClients = await consoleClientsRes.json();
+  assert.equal(consoleClients.clients[0].id, 'client-1');
+  assert.equal(consoleClients.host, `${upstreamHost}:${upstreamPort}`);
+  const clientsHit = seenHosts.find((item) => item.url === '/ops/api/clients');
+  assert.ok(clientsHit);
+  assert.equal(clientsHit.host, `${upstreamHost}:${upstreamPort}`);
+  assert.equal(clientsHit.cookie, '');
+  assert.match(clientsHit.auth, /^Bearer /);
+  const consoleClaims = verifyCompactToken(clientsHit.auth.slice(7), app.keys.publicKey);
+  assert.equal(consoleClaims.typ, 'capability');
+  assert.equal(consoleClaims.sub, user.user.id);
+  assert.equal(consoleClaims.ownerId, user.user.id);
+
+  const consoleExecRes = await fetch(`${base}/api/console/clients/client-1/exec`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Cookie: `ops_accounts_session=${user.token}`,
+    },
+    body: JSON.stringify({ command: 'whoami' }),
+  });
+  assert.equal(consoleExecRes.status, 200);
+  const consoleExec = await consoleExecRes.json();
+  assert.deepEqual(consoleExec.body, { command: 'whoami' });
+  assert.equal(consoleExec.auth, clientsHit.auth);
+
+  const blockedConsole = await fetch(`${base}/api/console/admin/users`, {
+    headers: { Cookie: `ops_accounts_session=${user.token}` },
+  });
+  assert.equal(blockedConsole.status, 404);
+  assert.ok(!seenHosts.some((item) => item.url === '/ops/api/admin/users'));
+  const anonymousConsole = await fetch(`${base}/api/console/clients`);
+  assert.equal(anonymousConsole.status, 401);
+
   const dl = await fetch(`${base}/downloads/ops-agent-linux-amd64.tar.gz`);
   assert.equal(dl.status, 200);
   assert.equal((await dl.arrayBuffer()).byteLength, 4);
-  assert.ok(seenHosts.some((item) => item.url === '/ops/' && item.host === `${upstreamHost}:${upstreamPort}`));
   assert.ok(seenHosts.some((item) => item.url === '/downloads/ops-agent-linux-amd64.tar.gz' && item.host === `${upstreamHost}:${upstreamPort}`));
+
+  // 前端静态资源必须包含账号中心自己的客户端页面，且不包含跳转核心 Ops Hub 的入口
+  const appJs = await fetch(`${base}/app.js`).then((res) => res.text());
+  assert.match(appJs, /我的客户端/);
+  assert.ok(!appJs.includes('accounts/ops'));
+  assert.ok(!appJs.includes('launchUrl'));
+  assert.ok(!appJs.includes('打开运维面板'));
 
   // WebSocket proxy: /agent reaches upstream with real Host and echoes frames
   const wsPort = app.server.address().port;

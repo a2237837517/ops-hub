@@ -95,3 +95,17 @@ test('账号中心提供带当前账号配置的专属客户端安装包下载�
   assert.ok(server.includes('agent-package'));
   assert.ok(server.includes('downloads\\/private'));
 });
+
+test('账号中心提供独立的我的客户端页面，不跳转核心 Ops Hub 面板', () => {
+  const accounts = fs.readFileSync(path.join(ROOT, 'modules', 'accounts', 'frontend', 'app.js'), 'utf8');
+  assert.match(accounts, /navButton\('clients', '我的客户端'\)/);
+  assert.match(accounts, /case 'clients': return renderClients\(\)/);
+  assert.match(accounts, /api\('console\/clients'\)/);
+  assert.match(accounts, /data-action="upgrade-client"/);
+  assert.ok(!accounts.includes('打开运维面板'));
+  assert.ok(!accounts.includes('launchUrl'));
+  const server = fs.readFileSync(path.join(ROOT, 'modules', 'accounts', 'backend', 'server.js'), 'utf8');
+  assert.ok(server.includes('proxyCoreConsole'));
+  assert.ok(server.includes('/api/console'));
+  assert.ok(!/proxyCoreHttp\(req, res, url, '\/ops'/.test(server));
+});

@@ -24,13 +24,12 @@ export function resolvePublicUrls(config, service, req = null) {
       base = '';
     }
   }
-  if (!base) return { base: '', agentUrl: '', opsUiUrl: '', downloadsUrl: '' };
+  if (!base) return { base: '', agentUrl: '', downloadsUrl: '' };
   if (!base.endsWith('/')) base += '/';
   const httpUrl = new URL(base);
   const wsUrl = new URL(base);
   wsUrl.protocol = httpUrl.protocol === 'https:' ? 'wss:' : 'ws:';
   const agentUrl = String(config.core?.publicAgentUrl || '').trim() || new URL('agent', wsUrl).toString();
-  const opsUiUrl = String(config.core?.publicOpsUiUrl || '').trim() || new URL('ops/', httpUrl).toString();
   const downloadsUrl = String(config.core?.publicDownloadsUrl || '').trim() || new URL('downloads/', httpUrl).toString();
-  return { base: httpUrl.toString(), agentUrl, opsUiUrl, downloadsUrl };
+  return { base: httpUrl.toString(), agentUrl, downloadsUrl };
 }

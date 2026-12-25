@@ -93,7 +93,6 @@
   ],
   "core": {
     "agentUrl": "wss://accounts.example.com/accounts/agent",
-    "opsUiUrl": "https://accounts.example.com/accounts/ops/",
     "downloadsUrl": "https://accounts.example.com/accounts/downloads/"
   },
   "settings": { "trialDays": 7, "trialPlanId": "basic" },
@@ -126,7 +125,7 @@
   ],
   "capabilities": [],
   "durations": [],
-  "core": { "agentUrl": "wss://accounts.example.com/accounts/agent", "opsUiUrl": "https://accounts.example.com/accounts/ops/", "downloadsUrl": "https://accounts.example.com/accounts/downloads/" },
+  "core": { "agentUrl": "wss://accounts.example.com/accounts/agent", "downloadsUrl": "https://accounts.example.com/accounts/downloads/" },
   "settings": { "trialDays": 7, "trialPlanId": "basic" },
   "payment": { "wechatPayConfigured": false }
 }
@@ -266,7 +265,7 @@
   "user": { "id": "usr_xxx", "username": "demo", "role": "user", "status": "active", "entitlement": {} },
   "entitlement": { "kind": "paid", "active": true, "planId": "pro", "planName": "专业版", "expiresAt": "...", "expiresAtSec": 1800000000, "daysLeft": 30, "limits": { "maxClients": 5, "maxConcurrentJobs": 5 }, "capabilities": ["mcp.invoke"], "capabilityDetails": [], "isTrial": false },
   "settings": { "trialDays": 7, "trialPlanId": "basic", "tokenTtlSec": 3600, "enrollmentTtlSec": 86400 },
-  "core": { "agentUrl": "wss://accounts.example.com/accounts/agent", "opsUiUrl": "https://accounts.example.com/accounts/ops/", "downloadsUrl": "https://accounts.example.com/accounts/downloads/" },
+  "core": { "agentUrl": "wss://accounts.example.com/accounts/agent", "downloadsUrl": "https://accounts.example.com/accounts/downloads/" },
   "authConfig": { "registrationEnabled": false, "emailConfigured": false, "wechatPayConfigured": false, "trialDays": 7 },
   "mcpGatewayUrl": "https://accounts.example.com/accounts/mcp"
 }
@@ -290,7 +289,7 @@
 
 ### 3.3 `POST /api/token`
 
-签发短期 Ops Hub 能力凭证（capability token），并给出运维面板登录链接。
+签发短期能力凭证（capability token），供高级 API 调用或客户端控制台后端使用；不返回/不跳转任何核心 Ops Hub 面板地址。
 
 请求体可为空 `{}`。
 
@@ -302,9 +301,7 @@
   "token": "eyJhbGciOiJFZERTQSIsInR5cCI6IkpXVCJ9...",
   "expiresAt": "2026-12-24T14:00:00.000Z",
   "expiresAtSec": 1800000000,
-  "entitlement": { "kind": "paid", "active": true, "planId": "pro", "planName": "专业版", "capabilities": ["..."], "limits": { "maxClients": 5, "maxConcurrentJobs": 5 } },
-  "opsUiUrl": "https://accounts.example.com/accounts/ops/",
-  "launchUrl": "https://accounts.example.com/accounts/ops/?token=eyJ..."
+  "entitlement": { "kind": "paid", "active": true, "planId": "pro", "planName": "专业版", "capabilities": ["..."], "limits": { "maxClients": 5, "maxConcurrentJobs": 5 } }
 }
 ```
 
@@ -313,7 +310,7 @@
 - 有效期默认 `tokenTtlSec`（默认 3600 秒），且会被订阅到期时间截断；
 - 已过期用户仍会拿到一个短时（60 秒）空能力 token，但核心会拒绝所有能力调用；
 - 管理员 token 拥有目录内全部能力，`limits` 为空；
-- `launchUrl` 通过账号中心公开运维面板入口打开，不暴露真实核心域名。
+- 客户侧不再提供 Ops Hub 面板登录链接；用户操作客户端统一使用账号中心自带的「我的客户端」页面。
 
 ### 3.4 `POST /api/agent-package`
 
@@ -691,7 +688,7 @@
   - 填齐 `appId/mchId/apiV3Key/merchantSerialNo/merchantPrivateKey/notifyUrl/platformPublicKey` 后 `wechatPayConfigured=true`，自动启用微信支付
 - MCP 网关：`mcpGateway: { enabled, upstreamScheme ("http"|"https"), upstreamDomain, upstreamIp, upstreamPort, upstreamPath, publicUrl, keyTtlSec }`
   - `enabled=true` 时必须至少配置 `upstreamDomain` 或 `upstreamIp`；
-  - `publicUrl` 必须是 http/https 地址；客户侧公开入口由它派生（去掉 `/mcp` 后追加 `agent`、`downloads/`、`ops/`），也可用 `core.publicBaseUrl` 或 `core.publicAgentUrl`/`publicOpsUiUrl`/`publicDownloadsUrl` 覆盖。
+  - `publicUrl` 必须是 http/https 地址；客户侧公开入口由它派生（去掉 `/mcp` 后追加 `agent`、`downloads/`），也可用 `core.publicBaseUrl` 或 `core.publicAgentUrl`/`publicDownloadsUrl` 覆盖。
 
 响应：与 `GET /api/admin/settings` 相同的最新设置。
 
@@ -723,13 +720,15 @@
 - Agent 的 `hello` 消息携带 `enrollmentToken`；核心验签、检查一次性 `jti`、`ownerId` 与 `maxClients` 后把客户端绑定到账号；
 - 客户端侧只看到 `accounts.example.com`，不出现真实核心域名/IP。
 
-### 5.3 公开安装包/运维面板代理
+### 5.3 客户端控制台 API 与公开下载
+
+账号中心前端自带「我的客户端」页面，所有操作调用同域 `/accounts/api/console/*`，由账号中心后端校验登录会话后注入签名 capability token 转发到核心 API；不透传账号 Cookie，不向浏览器暴露真实核心地址，也不代理/加载核心 Ops Hub 前端页面。
 
 | 路径 | 说明 |
 |---|---|
+| `/accounts/api/console/*` | 映射到核心 `/api/*`（白名单：客户端列表/详情/重命名/删除/升级、exec、jobs/output/cancel、files、agent-versions 等）；`/admin/*` 等管理接口不开放 |
 | `/accounts/downloads/*` | 反代到真实核心的下载目录（通用安装包等）；`/accounts/downloads` 会重定向到带斜杠地址 |
-| `/accounts/ops` | 302 跳转到 `/accounts/ops/` |
-| `/accounts/ops/*` | 反代到真实核心运维面板 `/ops/` 及其 API（相对路径资源、API 都走账号域名）；上游 `Location` 重定向会改写回账号中心路径 |
+| `/accounts/ops`、`/accounts/ops/*` | 不再代理核心 Ops Hub 面板；302 回落到账号中心首页 `/accounts/` |
 | `/accounts/api/downloads/private/:token/:filename` | 专属安装包私有下载（见 2.11） |
 
 ### 5.4 客户侧公开 URL 生成规则
@@ -743,10 +742,9 @@
 然后拼接：
 - `agentUrl`：`wss://.../accounts/agent`（http 时为 `ws://`）
 - `downloadsUrl`：`https://.../accounts/downloads/`
-- `opsUiUrl`：`https://.../accounts/ops/`
 - `mcpGatewayUrl`：`mcpGateway.publicUrl`（默认 `/accounts/mcp`）
 
-可用 `core.publicAgentUrl`、`core.publicDownloadsUrl`、`core.publicOpsUiUrl` 单独覆盖。
+可用 `core.publicAgentUrl`、`core.publicDownloadsUrl` 单独覆盖。核心 API 基地址 `core.opsUiUrl` 仅服务端内部用于代理客户端控制台 API，不会出现在客户侧响应中。
 
 ## 6. 与核心的签名凭证契约
 

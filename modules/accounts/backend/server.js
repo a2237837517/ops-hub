@@ -316,6 +316,150 @@ export function createAccountsServer({ config, logger = console }) {
     });
   }
 
+  const CONSOLE_API_RULES = [
+    /^\/api\/capabilities$/,
+    /^\/api\/agent-versions$/,
+    /^\/api\/clients$/,
+    /^\/api\/clients\/[^/]+$/,
+    /^\/api\/clients\/[^/]+\/(latency|jobs|exec|upgrade|shell-session)$/,
+    /^\/api\/clients\/[^/]+\/files$/,
+    /^\/api\/clients\/[^/]+\/files\/(read|tail|write|download)$/,
+    /^\/api\/clients\/[^/]+\/files\/upload(\/(init|chunk|complete))?$/,
+    /^\/api\/jobs$/,
+    /^\/api\/jobs\/[^/]+$/,
+    /^\/api\/jobs\/[^/]+\/(output|cancel)$/,
+    /^\/api\/transfers$/,
+    /^\/api\/audit$/,
+  ];
+
+  const consoleTokenCache = new Map();
+
+  function consoleTokenFor(user) {
+    const now = Math.floor(Date.now() / 1000);
+    const ent = service.entitlementFor(user, now);
+    const fingerprint = JSON.stringify({
+      role: user.role,
+      status: user.status,
+      updatedAt: user.updatedAt || '',
+      kind: ent.kind,
+      planId: ent.planId || '',
+      expiresAt: ent.expiresAt || null,
+      limits: ent.limits || {},
+      capabilities: ent.capabilities || {},
+    });
+    const cached = consoleTokenCache.get(user.id);
+    if (cached && cached.fingerprint === fingerprint && cached.expiresAtSec - now > 10) {
+      return cached.token;
+    }
+    const issued = service.issueCapabilityToken(user, { ttlSec: 120, silent: true });
+    consoleTokenCache.set(user.id, {
+      token: issued.token,
+      expiresAtSec: issued.expiresAtSec,
+      fingerprint,
+    });
+    return issued.token;
+  }
+
+  async function proxyCoreConsole(req, res, url, user) {
+    const pathname = url.pathname;
+    const rest = pathname.slice('/api/console'.length) || '';
+    const apiPath = `/api${rest}`;
+    if (!CONSOLE_API_RULES.some((pattern) => pattern.test(apiPath))) {
+      sendJson(res, 404, { success: false, message: 'not found' });
+      return;
+    }
+    const target = coreUpstreamFor(config.core?.opsUiUrl);
+    if (!target) {
+      sendJson(res, 502, { success: false, message: '核心服务暂不可用' });
+      return;
+    }
+    let token;
+    try {
+      token = consoleTokenFor(user);
+    } catch {
+      sendJson(res, 403, { success: false, message: '当前账号无法访问客户端，请检查订阅状态' });
+      return;
+    }
+    const upstreamPath = `${target.basePath}${apiPath}${url.search || ''}`;
+    const headers = {};
+    for (const [key, value] of Object.entries(req.headers)) {
+      const lower = key.toLowerCase();
+      if ([
+        'host', 'connection', 'keep-alive', 'transfer-encoding', 'upgrade', 'proxy-connection',
+        'cookie', 'authorization', 'x-real-ip', 'x-forwarded-for', 'x-forwarded-proto',
+      ].includes(lower)) continue;
+      if (value !== undefined) headers[key] = value;
+    }
+    const rawIp = String(req.headers['x-real-ip'] || req.headers['x-forwarded-for'] || req.socket?.remoteAddress || '').split(',')[0].trim();
+    headers.host = target.hostHeader;
+    headers.authorization = `Bearer ${token}`;
+    headers['x-real-ip'] = rawIp;
+    headers['x-forwarded-for'] = rawIp;
+    headers['x-forwarded-proto'] = String(req.headers['x-forwarded-proto'] || (config.cookieSecure ? 'https' : 'http')).split(',')[0].trim();
+    const lib = target.scheme === 'http' ? http : https;
+    const options = {
+      protocol: `${target.scheme}:`,
+      hostname: target.hostname,
+      port: target.port,
+      path: upstreamPath,
+      method: req.method,
+      headers,
+      agent: target.scheme === 'http' ? upstreamHttpAgent : upstreamHttpsAgent,
+    };
+    if (target.lookupIp) options.lookup = makeIpLookup(target.lookupIp);
+    await new Promise((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        resolve();
+      };
+      let upstreamReq;
+      try {
+        upstreamReq = lib.request(options, (upstreamRes) => {
+          if (upstreamRes.statusCode === 401) {
+            upstreamRes.resume();
+            sendJson(res, 403, { success: false, message: '当前账号无权执行该操作或订阅已过期', code: 'CAPABILITY_REQUIRED' });
+            finish();
+            return;
+          }
+          const outHeaders = {};
+          for (const [key, value] of Object.entries(upstreamRes.headers || {})) {
+            const lower = key.toLowerCase();
+            if (['connection', 'keep-alive', 'transfer-encoding', 'upgrade', 'proxy-authenticate', 'proxy-authorization', 'te', 'trailer', 'set-cookie'].includes(lower)) continue;
+            outHeaders[key] = value;
+          }
+          res.statusCode = upstreamRes.statusCode || 502;
+          for (const [key, value] of Object.entries(outHeaders)) {
+            if (value !== undefined) res.setHeader(key, value);
+          }
+          upstreamRes.on('error', () => {
+            if (!res.writableEnded) res.destroy();
+            finish();
+          });
+          res.once('close', finish);
+          res.once('finish', finish);
+          upstreamRes.pipe(res);
+        });
+      } catch {
+        if (!res.headersSent) sendJson(res, 502, { success: false, message: '核心服务暂不可用' });
+        finish();
+        return;
+      }
+      upstreamReq.setTimeout(300000, () => upstreamReq.destroy(new Error('upstream timeout')));
+      upstreamReq.on('error', () => {
+        if (!res.headersSent) sendJson(res, 502, { success: false, message: '核心服务暂不可用' });
+        else if (!res.writableEnded) res.destroy();
+        finish();
+      });
+      req.on('aborted', () => upstreamReq.destroy());
+      res.once('close', () => {
+        if (!res.writableEnded) upstreamReq.destroy();
+      });
+      req.pipe(upstreamReq);
+    });
+  }
+
   function proxyAgentUpgrade(req, socket, head) {
     const target = coreUpstreamFor(config.core?.agentUrl);
     if (!target) {
@@ -407,7 +551,6 @@ export function createAccountsServer({ config, logger = console }) {
       },
       core: {
         agentUrl: pub.agentUrl,
-        opsUiUrl: pub.opsUiUrl,
         downloadsUrl: pub.downloadsUrl,
       },
       authConfig: service.getPublicAuthConfig(),
@@ -436,7 +579,7 @@ export function createAccountsServer({ config, logger = console }) {
 
   const publicCorePayload = (req) => {
     const pub = publicUrls(req);
-    return { agentUrl: pub.agentUrl, opsUiUrl: pub.opsUiUrl, downloadsUrl: pub.downloadsUrl };
+    return { agentUrl: pub.agentUrl, downloadsUrl: pub.downloadsUrl };
   };
 
   route('GET', /^\/api\/catalog$/, async (req) => ({
@@ -549,16 +692,7 @@ export function createAccountsServer({ config, logger = console }) {
     const auth = requireAuth(req, res);
     if (!auth) return { handled: true };
     const issued = service.issueCapabilityToken(auth.user);
-    const opsUiUrl = publicUrls(req).opsUiUrl;
-    let launchUrl = '';
-    try {
-      const u = new URL(opsUiUrl);
-      u.searchParams.set('token', issued.token);
-      launchUrl = u.toString();
-    } catch {
-      launchUrl = `${opsUiUrl}?token=${encodeURIComponent(issued.token)}`;
-    }
-    return { success: true, ...issued, opsUiUrl, launchUrl };
+    return { success: true, ...issued };
   });
 
   route('POST', /^\/api\/agent-package$/, async (req, res) => {
@@ -1102,9 +1236,10 @@ export function createAccountsServer({ config, logger = console }) {
       await handleMcpGateway(req, res, url);
       return;
     }
-    if (pathname === '/ops') {
+    // 客户侧不再提供核心 Ops Hub 面板或任何跳转，旧的 /ops 入口回落到账号中心自己的界面。
+    if (pathname === '/ops' || pathname.startsWith('/ops/')) {
       res.statusCode = 302;
-      res.setHeader('Location', publicUrls(req).opsUiUrl || './ops/');
+      res.setHeader('Location', publicUrls(req).base || '/');
       res.end();
       return;
     }
@@ -1114,12 +1249,14 @@ export function createAccountsServer({ config, logger = console }) {
       res.end();
       return;
     }
-    if (pathname.startsWith('/ops/')) {
-      await proxyCoreHttp(req, res, url, '/ops', config.core.opsUiUrl);
-      return;
-    }
     if (pathname.startsWith('/downloads/')) {
       await proxyCoreHttp(req, res, url, '/downloads', config.core.downloadsUrl);
+      return;
+    }
+    if (pathname === '/api/console' || pathname.startsWith('/api/console/')) {
+      const auth = requireAuth(req, res);
+      if (!auth) return;
+      await proxyCoreConsole(req, res, url, auth.user);
       return;
     }
     if (pathname === '/agent') {

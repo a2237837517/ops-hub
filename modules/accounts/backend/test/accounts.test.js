@@ -68,7 +68,9 @@ test('accounts module: admin bootstrap, login and static frontend', async (t) =>
   const { base, app } = await startApp(t);
   const index = await fetch(`${base}/`);
   assert.equal(index.status, 200);
-  assert.match(await index.text(), /Ops Hub 账号与订阅/);
+  const indexHtml = await index.text();
+  assert.match(indexHtml, /账号中心/);
+  assert.ok(!indexHtml.includes('Ops Hub'));
 
   const bad = await call(base, '/api/auth/login', { method: 'POST', body: { username: 'admin', password: 'wrong' } });
   assert.equal(bad.status, 401);
