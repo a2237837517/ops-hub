@@ -4,7 +4,7 @@ import net from 'node:net';
 import tls from 'node:tls';
 import fs from 'node:fs';
 import path from 'node:path';
-import { CATALOG, DURATIONS } from './catalog.js';
+import { CATALOG } from './catalog.js';
 import { AccountsStore } from './store.js';
 import { AccountsService } from './service.js';
 import { loadOrCreateKeys } from './security.js';
@@ -661,7 +661,6 @@ export function createAccountsServer({ config, logger = console }) {
   route('GET', /^\/api\/catalog$/, async (req) => ({
     success: true,
     capabilities: CATALOG,
-    durations: DURATIONS,
     core: publicCorePayload(req),
     settings: { trialDays: Number(store.state.settings.trialDays), trialPlanId: store.state.settings.trialPlanId },
     payment: {
@@ -674,7 +673,6 @@ export function createAccountsServer({ config, logger = console }) {
     success: true,
     plans: service.publicPlans(),
     capabilities: CATALOG,
-    durations: DURATIONS,
     core: publicCorePayload(req),
     settings: { trialDays: Number(store.state.settings.trialDays), trialPlanId: store.state.settings.trialPlanId },
     payment: {
@@ -922,7 +920,7 @@ export function createAccountsServer({ config, logger = console }) {
     const auth = requireAuth(req, res);
     if (!auth) return { handled: true };
     const body = await readJson(req);
-    const { order, reused } = await service.createOrder(auth.user, body.planId, body.durationId, {
+    const { order, reused } = await service.createOrder(auth.user, body.planId, {
       paymentMethod: body.paymentMethod,
     });
     let message = reused
@@ -1142,8 +1140,15 @@ export function createAccountsServer({ config, logger = console }) {
       success: true,
       plans: Object.values(store.state.plans).map((plan) => service.publicPlan(plan)),
       capabilities: CATALOG,
-      durations: DURATIONS,
     };
+  });
+
+  route('POST', /^\/api\/admin\/plans$/, async (req, res) => {
+    const auth = requireAdmin(req, res);
+    if (!auth) return { handled: true };
+    const body = await readJson(req);
+    const plan = service.createPlan(body, auth.user);
+    return { success: true, plan: service.publicPlan(plan) };
   });
 
   route('PUT', /^\/api\/admin\/plans\/([^/]+)$/, async (req, res, match) => {
@@ -1152,6 +1157,13 @@ export function createAccountsServer({ config, logger = console }) {
     const body = await readJson(req);
     const plan = service.updatePlan(decodeURIComponent(match[1]), body, auth.user);
     return { success: true, plan: service.publicPlan(plan) };
+  });
+
+  route('DELETE', /^\/api\/admin\/plans\/([^/]+)$/, async (req, res, match) => {
+    const auth = requireAdmin(req, res);
+    if (!auth) return { handled: true };
+    const deleted = service.deletePlan(decodeURIComponent(match[1]), auth.user);
+    return { success: true, ...deleted };
   });
 
   route('GET', /^\/api\/admin\/redemption-codes$/, async (req, res) => {

@@ -361,7 +361,7 @@ test('WeChat Pay native order creation, signed callback activation, sync and ide
   const orderRes = await call(base, '/api/orders', {
     method: 'POST',
     token: user.token,
-    body: { planId: 'pro', durationId: '7d' },
+    body: { planId: 'pro' },
   });
   assert.equal(orderRes.status, 200);
   const order = orderRes.data.order;
@@ -369,13 +369,13 @@ test('WeChat Pay native order creation, signed callback activation, sync and ide
   assert.equal(order.paymentMethod, 'wechat');
   assert.match(order.wechatCodeUrl, /^weixin:\/\/wxpay/);
   assert.equal(requests.length, 1);
-  assert.equal(orderTotals.get(order.id), 2500);
+  assert.equal(orderTotals.get(order.id), 500);
 
   // Repeated click on the same subscription reuses pending order and does not create another WeChat prepay
   const repeatRes = await call(base, '/api/orders', {
     method: 'POST',
     token: user.token,
-    body: { planId: 'pro', durationId: '7d' },
+    body: { planId: 'pro' },
   });
   assert.equal(repeatRes.status, 200);
   assert.equal(repeatRes.data.reused, true);
@@ -387,8 +387,8 @@ test('WeChat Pay native order creation, signed callback activation, sync and ide
   const buyerUser = started.app.service.findUserByUsername('buyer');
   const requestsBeforeConcurrent = requests.length;
   const [c1, c2] = await Promise.all([
-    started.app.service.createOrder(buyerUser, 'pro', '5d'),
-    started.app.service.createOrder(buyerUser, 'pro', '5d'),
+    started.app.service.createOrder(buyerUser, 'basic'),
+    started.app.service.createOrder(buyerUser, 'basic'),
   ]);
   assert.equal(c1.order.id, c2.order.id);
   assert.equal(c2.reused, true);
@@ -461,7 +461,7 @@ test('WeChat Pay native order creation, signed callback activation, sync and ide
   const order2Res = await call(base, '/api/orders', {
     method: 'POST',
     token: user.token,
-    body: { planId: 'basic', durationId: '1d' },
+    body: { planId: 'basic' },
   });
   assert.equal(order2Res.status, 200);
   const order2 = order2Res.data.order;
@@ -475,7 +475,7 @@ test('WeChat Pay native order creation, signed callback activation, sync and ide
   const order3Res = await call(base, '/api/orders', {
     method: 'POST',
     token: user.token,
-    body: { planId: 'pro', durationId: '7d' },
+    body: { planId: 'pro' },
   });
   assert.equal(order3Res.status, 200);
   const order3 = order3Res.data.order;
@@ -483,7 +483,7 @@ test('WeChat Pay native order creation, signed callback activation, sync and ide
   const order4Res = await call(base, '/api/orders', {
     method: 'POST',
     token: user.token,
-    body: { planId: 'pro', durationId: '7d' },
+    body: { planId: 'pro' },
   });
   assert.equal(order4Res.status, 200);
   assert.equal(order4Res.data.reused, false);
@@ -496,7 +496,7 @@ test('repeated paid subscription clicks reuse pending order instead of creating 
   const { app, base } = await startApp(t);
   const adminToken = await loginAdmin(base);
   const user = await createAndLoginUser(base, adminToken, 'clicker');
-  const body = { planId: 'pro', durationId: '7d' };
+  const body = { planId: 'pro' };
 
   const first = await call(base, '/api/orders', { method: 'POST', token: user.token, body });
   assert.equal(first.status, 200);
@@ -525,7 +525,7 @@ test('repeated paid subscription clicks reuse pending order instead of creating 
   const other = await call(base, '/api/orders', {
     method: 'POST',
     token: user.token,
-    body: { planId: 'pro', durationId: '1d' },
+    body: { planId: 'basic' },
   });
   assert.equal(other.status, 200);
   assert.equal(other.data.reused, false);
@@ -537,6 +537,75 @@ test('repeated paid subscription clicks reuse pending order instead of creating 
   assert.equal(afterPay.status, 200);
   assert.equal(afterPay.data.reused, false);
   assert.notEqual(afterPay.data.order.id, firstId);
+});
+
+test('plan management supports add/edit/delete with single hourly duration', async (t) => {
+  const { base, app } = await startApp(t);
+  const adminToken = await loginAdmin(base);
+
+  let plans = await call(base, '/api/plans');
+  const basic = plans.data.plans.find((p) => p.id === 'basic');
+  assert.equal(basic.durationHours, 24);
+  assert.equal(basic.durationLabel, '24 小时（1 天）');
+  assert.equal(basic.priceCents, 200);
+  assert.equal('durations' in basic, false);
+
+  const created = await call(base, '/api/admin/plans', {
+    method: 'POST',
+    token: adminToken,
+    body: { name: '小时版', description: '按小时计费', durationHours: 6, priceCents: 123, limits: { maxClients: 2, maxConcurrentJobs: 3 } },
+  });
+  assert.equal(created.status, 200, JSON.stringify(created.data));
+  const id = created.data.plan.id;
+  assert.match(id, /^plan_/);
+  assert.equal(created.data.plan.durationHours, 6);
+  assert.equal(created.data.plan.durationLabel, '6 小时');
+  assert.equal(created.data.plan.priceCents, 123);
+  assert.ok(created.data.plan.capabilities.includes('mcp.invoke'));
+
+  const updated = await call(base, `/api/admin/plans/${id}`, {
+    method: 'PUT',
+    token: adminToken,
+    body: { name: '小时版+', durationHours: 36, priceCents: 456, capabilities: ['client.list', 'mcp.invoke'] },
+  });
+  assert.equal(updated.status, 200, JSON.stringify(updated.data));
+  assert.equal(updated.data.plan.name, '小时版+');
+  assert.equal(updated.data.plan.durationHours, 36);
+  assert.equal(updated.data.plan.durationLabel, '36 小时');
+  assert.equal(updated.data.plan.priceCents, 456);
+
+  const legacy = await call(base, `/api/admin/plans/${id}`, {
+    method: 'PUT',
+    token: adminToken,
+    body: { durations: [{ id: '1d', priceCents: 100 }] },
+  });
+  assert.equal(legacy.status, 400);
+
+  const user = await createAndLoginUser(base, adminToken, 'hourlybuyer');
+  const orderRes = await call(base, '/api/orders', { method: 'POST', token: user.token, body: { planId: id } });
+  assert.equal(orderRes.status, 200, JSON.stringify(orderRes.data));
+  assert.equal(orderRes.data.order.amountCents, 456);
+  assert.equal(orderRes.data.order.durationHours, 36);
+  assert.equal(orderRes.data.order.durationLabel, '36 小时');
+  const paid = await call(base, `/api/admin/orders/${orderRes.data.order.id}/pay`, { method: 'POST', token: adminToken, body: {} });
+  assert.equal(paid.status, 200);
+  const me = await call(base, '/api/me', { token: user.token });
+  assert.equal(me.data.entitlement.kind, 'paid');
+  assert.equal(me.data.entitlement.planId, id);
+  assert.ok(me.data.entitlement.hoursLeft >= 35 && me.data.entitlement.hoursLeft <= 36);
+
+  const blocked = await call(base, `/api/admin/plans/${id}`, { method: 'DELETE', token: adminToken });
+  assert.equal(blocked.status, 400);
+  const storedUser = app.store.state.users[user.user.id];
+  storedUser.subscription.expiresAt = Math.floor(Date.now() / 1000) - 10;
+  app.store.save();
+  const deleted = await call(base, `/api/admin/plans/${id}`, { method: 'DELETE', token: adminToken });
+  assert.equal(deleted.status, 200, JSON.stringify(deleted.data));
+  plans = await call(base, '/api/plans');
+  assert.equal(plans.data.plans.some((p) => p.id === id), false);
+
+  const deleteTrial = await call(base, '/api/admin/plans/basic', { method: 'DELETE', token: adminToken });
+  assert.equal(deleteTrial.status, 400);
 });
 
 test('MCP gateway proxies with hidden upstream domain/IP and user capability token', async (t) => {
@@ -663,14 +732,14 @@ test('admin grant, order payment and redemption all produce visible subscription
   let res = await call(base, `/api/admin/users/${user.user.id}/grant`, {
     method: 'POST',
     token: adminToken,
-    body: { planId: 'pro', days: 5, note: '客服补开' },
+    body: { planId: 'pro', hours: 120, note: '客服补开' },
   });
   assert.equal(res.status, 200);
 
   res = await call(base, '/api/orders', {
     method: 'POST',
     token: user.token,
-    body: { planId: 'basic', durationId: '1d' },
+    body: { planId: 'basic' },
   });
   assert.equal(res.status, 200);
   const order = res.data.order;
@@ -680,7 +749,7 @@ test('admin grant, order payment and redemption all produce visible subscription
   res = await call(base, '/api/admin/redemption-codes', {
     method: 'POST',
     token: adminToken,
-    body: { planId: 'pro', durationId: '7d', maxUses: 1 },
+    body: { planId: 'pro', maxUses: 1 },
   });
   assert.equal(res.status, 200);
   const code = res.data.code;
@@ -694,10 +763,11 @@ test('admin grant, order payment and redemption all produce visible subscription
   const trialRecord = list.find((r) => r.source === 'trial');
   assert.ok(trialRecord);
   assert.equal(trialRecord.planName, '基础版');
-  assert.ok(trialRecord.days >= 7);
+  assert.ok(trialRecord.hours >= 168);
   const adminRecord = list.find((r) => r.source === 'admin');
   assert.ok(adminRecord);
   assert.equal(adminRecord.planName, '专业版');
+  assert.equal(adminRecord.hours, 120);
   assert.equal(adminRecord.days, 5);
   assert.equal(adminRecord.note, '客服补开');
   const adminMe = await call(base, '/api/me', { token: adminToken });
@@ -1071,14 +1141,14 @@ test('微信打赏码收款：上传收款码、随机小数尾数订单、wecha
   const authCfg = await call(base, '/api/auth/config');
   assert.equal(authCfg.data.rewardPayConfigured, true);
 
-  const body = { planId: 'pro', durationId: '7d' };
+  const body = { planId: 'pro' };
   const first = await call(base, '/api/orders', { method: 'POST', token: user.token, body });
   assert.equal(first.status, 200);
   const order = first.data.order;
   assert.equal(order.paymentMethod, 'reward');
   assert.equal(order.status, 'pending');
-  assert.equal(order.baseAmountCents, 2500);
-  assert.ok(order.amountCents > 2500 && order.amountCents <= 2599);
+  assert.equal(order.baseAmountCents, 500);
+  assert.ok(order.amountCents > 500 && order.amountCents <= 599);
   assert.notEqual(order.amountCents % 100, 0);
 
   const repeat = await call(base, '/api/orders', { method: 'POST', token: user.token, body });
@@ -1155,7 +1225,6 @@ test('微信打赏码收款：上传收款码、随机小数尾数订单、wecha
   assert.equal(res.status, 404);
   assert.equal(res.data.code, 'REWARD_ORDER_NOT_FOUND');
 
-  const meBefore = await call(base, '/api/me', { token: user.token });
   res = await call(base, '/api/payments/reward/notify', {
     method: 'POST',
     body: raw,
@@ -1180,7 +1249,8 @@ test('微信打赏码收款：上传收款码、随机小数尾数订单、wecha
   const meAfter = await call(base, '/api/me', { token: user.token });
   assert.equal(meAfter.data.entitlement.kind, 'paid');
   assert.equal(meAfter.data.entitlement.planId, 'pro');
-  assert.ok(Date.parse(meAfter.data.entitlement.expiresAt) >= Date.parse(meBefore.data.entitlement.expiresAt));
+  assert.ok(Date.parse(meAfter.data.entitlement.expiresAt) > Date.now() + 23 * 3600 * 1000);
+  assert.ok(meAfter.data.entitlement.hoursLeft >= 23);
   const records = await call(base, '/api/subscription-records', { token: user.token });
   assert.ok(records.data.records.some((record) => record.source === 'reward' && record.orderId === order.id && record.sourceLabel === '微信打赏码'));
 

@@ -151,6 +151,22 @@ test('账号中心提供简明分步骤使用教程页面', () => {
   assert.match(css, /\.guide-step-num \{/);
 });
 
+test('套餐管理支持新增、修改、删除且每个套餐只配置一个小时时长', () => {
+  const accounts = fs.readFileSync(path.join(ROOT, 'modules', 'accounts', 'frontend', 'app.js'), 'utf8');
+  const start = accounts.indexOf('function renderAdminPlans()');
+  const end = accounts.indexOf('function renderAdminCodes()', start);
+  assert.ok(start > 0 && end > start);
+  const plans = accounts.slice(start, end);
+  assert.match(plans, /data-action="create-plan"/);
+  assert.match(plans, /data-action="delete-plan"/);
+  assert.match(plans, /name="durationHours"/);
+  assert.match(plans, /24 = 1 天/);
+  assert.match(plans, /name="price"/);
+  assert.doesNotMatch(plans, /durations|price_\$\{/);
+  assert.match(accounts, /api\('admin\/plans', \{\s*method: 'POST'/);
+  assert.match(accounts, /method: 'DELETE'/);
+});
+
 test('账号中心我的客户端页面只展示在线与使用记录，文件和远程命令仅保留接口', () => {
   const accounts = fs.readFileSync(path.join(ROOT, 'modules', 'accounts', 'frontend', 'app.js'), 'utf8');
   assert.match(accounts, /使用记录/);

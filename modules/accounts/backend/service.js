@@ -16,7 +16,7 @@ import {
   REWARD_DEFAULT_INSTRUCTION,
   formatCents,
 } from './reward-pay.js';
-import { CATALOG, CAPABILITY_IDS, DURATIONS } from './catalog.js';
+import { CATALOG, CAPABILITY_IDS, BASIC_CAPS, formatDurationLabel } from './catalog.js';
 import {
   hashPassword,
   verifyPassword,
@@ -30,6 +30,8 @@ import {
 } from './security.js';
 
 const DAY = 24 * 60 * 60;
+const HOUR = 60 * 60;
+const MAX_DURATION_HOURS = 3650 * 24;
 const WECHAT_PREPAY_REUSE_MS = 110 * 60 * 1000;
 const REWARD_AMOUNT_HOLD_MS = 24 * 60 * 60 * 1000;
 const CATALOG_IDS = CATALOG.map((item) => item.id);
@@ -70,6 +72,39 @@ function validateEmail(value) {
     throw apiError(400, '邮箱格式不正确');
   }
   return email;
+}
+
+function validateDurationHours(value, label = '时长') {
+  const hours = Number(value);
+  if (!Number.isFinite(hours) || !Number.isInteger(hours) || hours <= 0 || hours > MAX_DURATION_HOURS) {
+    throw apiError(400, `${label}必须是 1-${MAX_DURATION_HOURS} 之间的整数小时`);
+  }
+  return hours;
+}
+
+function validatePriceCents(value) {
+  const cents = Number(value);
+  if (!Number.isFinite(cents) || cents < 0 || cents > 1_000_000_000) throw apiError(400, '价格非法');
+  return Math.round(cents);
+}
+
+function planDurationHours(plan) {
+  const hours = Number(plan?.durationHours);
+  return Number.isFinite(hours) && hours > 0 ? Math.round(hours) : 24;
+}
+
+function orderDurationHours(order) {
+  const hours = Number(order?.durationHours);
+  if (Number.isFinite(hours) && hours > 0) return Math.round(hours);
+  const days = Number(order?.days);
+  return Number.isFinite(days) && days > 0 ? Math.max(1, Math.round(days * 24)) : 24;
+}
+
+function recordDurationHours(record) {
+  const hours = Number(record?.hours ?? record?.durationHours);
+  if (Number.isFinite(hours) && hours > 0) return Math.round(hours);
+  const days = Number(record?.days);
+  return Number.isFinite(days) && days > 0 ? Math.max(1, Math.round(days * 24)) : 24;
 }
 
 export class AccountsService {
@@ -213,6 +248,7 @@ export class AccountsService {
       expiresAt: ent.expiresAt ? new Date(ent.expiresAt * 1000).toISOString() : null,
       expiresAtSec: ent.expiresAt,
       daysLeft: ent.expiresAt ? Math.max(0, Math.ceil((ent.expiresAt - now) / DAY)) : null,
+      hoursLeft: ent.expiresAt ? Math.max(0, Math.ceil((ent.expiresAt - now) / HOUR)) : null,
       limits: ent.limits || {},
       capabilities: Object.keys(ent.capabilities || {}),
       capabilityDetails,
@@ -248,13 +284,16 @@ export class AccountsService {
   }
 
   publicPlan(plan) {
+    const durationHours = planDurationHours(plan);
     return {
       id: plan.id,
       name: plan.name,
       description: plan.description || '',
       capabilities: [...(plan.capabilities || [])],
       limits: { ...(plan.limits || {}) },
-      durations: (plan.durations || []).map((item) => ({ ...item })),
+      durationHours,
+      durationLabel: formatDurationLabel(durationHours),
+      priceCents: Math.max(0, Math.round(Number(plan.priceCents) || 0)),
       enabled: plan.enabled !== false,
     };
   }
@@ -266,15 +305,17 @@ export class AccountsService {
   }
 
   publicOrder(order) {
+    const durationHours = orderDurationHours(order);
     return {
       id: order.id,
       userId: order.userId,
       username: order.username || '',
       planId: order.planId,
       planName: order.planName,
-      durationId: order.durationId,
-      durationLabel: order.durationLabel,
-      days: order.days,
+      durationId: order.durationId || `${durationHours}h`,
+      durationLabel: formatDurationLabel(durationHours),
+      durationHours,
+      days: Math.round((durationHours / 24) * 100) / 100,
       amountCents: order.amountCents,
       baseAmountCents: order.baseAmountCents ?? order.amountCents,
       currency: order.currency || 'CNY',
@@ -293,12 +334,14 @@ export class AccountsService {
   }
 
   publicCode(record) {
+    const durationHours = recordDurationHours(record);
     return {
       id: record.id,
       codePrefix: record.codePrefix,
       planId: record.planId,
-      days: record.days,
-      durationLabel: record.durationLabel || '',
+      hours: durationHours,
+      days: Math.round((durationHours / 24) * 100) / 100,
+      durationLabel: formatDurationLabel(durationHours),
       maxUses: record.maxUses,
       usedCount: record.usedCount,
       usedBy: record.usedBy || [],
@@ -370,7 +413,9 @@ export class AccountsService {
         username: user.username,
         planId: trialPlan?.id || trialPlanId,
         planName: trialPlan?.name || trialPlanId,
+        hours: Math.round(trialDays * 24),
         days: Math.round(trialDays * 100) / 100,
+        durationLabel: formatDurationLabel(Math.round(trialDays * 24)),
         source: 'trial',
         sourceLabel: sourceLabel('trial'),
         orderId: null,
@@ -807,13 +852,12 @@ export class AccountsService {
   }
 
   // ---------- plans / orders / subscriptions ----------
-  applyPlanGrant(userId, planId, days, source, meta = {}) {
+  applyPlanGrant(userId, planId, durationHours, source, meta = {}) {
     const user = this.getUser(userId);
     if (!user) throw apiError(404, '用户不存在');
     const plan = this.state.plans[planId];
     if (!plan) throw apiError(400, '套餐不存在');
-    const addDays = Number(days);
-    if (!Number.isFinite(addDays) || addDays <= 0) throw apiError(400, '时长必须大于 0');
+    const hours = validateDurationHours(durationHours, '订阅时长');
     const now = nowSec();
     const current = user.subscription;
     const beforeExpiresAt = current && Number(current.expiresAt) > now ? Number(current.expiresAt) : null;
@@ -826,7 +870,7 @@ export class AccountsService {
     user.subscription = {
       planId,
       startsAt,
-      expiresAt: base + Math.round(addDays * DAY),
+      expiresAt: base + Math.round(hours * HOUR),
       source,
       updatedAt: nowIso(),
       ...(meta.orderId ? { orderId: meta.orderId } : {}),
@@ -839,7 +883,9 @@ export class AccountsService {
       username: user.username,
       planId: plan.id,
       planName: plan.name,
-      days: Math.round(addDays * 100) / 100,
+      hours,
+      days: Math.round((hours / 24) * 100) / 100,
+      durationLabel: formatDurationLabel(hours),
       source,
       sourceLabel: sourceLabel(source),
       orderId: meta.orderId || null,
@@ -875,15 +921,16 @@ export class AccountsService {
         const plan = this.state.plans[sub.planId];
         if (plan) {
           const start = Number(sub.startsAt) || now;
-          const days = Math.max(1, Math.round((Number(sub.expiresAt) - start) / DAY));
-          const source = sub.source || 'admin';
+          const hours = Math.max(1, Math.round((Number(sub.expiresAt) - start) / HOUR));
           const record = {
             id: randomId('sub'),
             userId: user.id,
             username: user.username,
             planId: plan.id,
             planName: plan.name,
-            days,
+            hours,
+            days: Math.round((hours / 24) * 100) / 100,
+            durationLabel: formatDurationLabel(hours),
             source,
             sourceLabel: sourceLabel(source),
             orderId: sub.orderId || null,
@@ -904,14 +951,16 @@ export class AccountsService {
         const plan = this.state.plans[trialPlanId] || this.state.plans.basic;
         if (plan) {
           const start = Number(user.trialStartedAt) || Number(user.trialEndsAt) - DAY;
-          const days = Math.max(1, Math.round((Number(user.trialEndsAt) - start) / DAY));
+          const hours = Math.max(1, Math.round((Number(user.trialEndsAt) - start) / HOUR));
           const record = {
             id: randomId('sub'),
             userId: user.id,
             username: user.username,
             planId: plan.id,
             planName: plan.name,
-            days,
+            hours,
+            days: Math.round((hours / 24) * 100) / 100,
+            durationLabel: formatDurationLabel(hours),
             source: 'trial',
             sourceLabel: sourceLabel('trial'),
             orderId: null,
@@ -939,7 +988,9 @@ export class AccountsService {
       username: record.username || '',
       planId: record.planId,
       planName: record.planName,
+      hours: recordDurationHours(record),
       days: record.days,
+      durationLabel: formatDurationLabel(recordDurationHours(record)),
       source: record.source,
       sourceLabel: record.sourceLabel || sourceLabel(record.source),
       orderId: record.orderId || null,
@@ -968,12 +1019,14 @@ export class AccountsService {
       .map((record) => this.publicSubscriptionRecord(record));
   }
 
-  async createOrder(user, planId, durationId, options = {}) {
+  async createOrder(user, planId, options = {}) {
+    if (typeof options === 'string') options = {};
     const plan = this.state.plans[planId];
     if (!plan || plan.enabled === false) throw apiError(400, '套餐不存在或已停用');
-    const duration = (plan.durations || []).find((item) => item.id === durationId);
-    if (!duration) throw apiError(400, '订阅时长不存在');
-    const priceCents = Math.max(0, Math.round(Number(duration.priceCents) || 0));
+    const hours = planDurationHours(plan);
+    const durationId = `${hours}h`;
+    const durationLabel = formatDurationLabel(hours);
+    const priceCents = validatePriceCents(plan.priceCents ?? 0);
     const wechatCfg = this.state.settings.wechatPay || {};
     const rewardCfg = this.state.settings.rewardPay || {};
     const requested = String(options.paymentMethod || 'auto');
@@ -989,7 +1042,7 @@ export class AccountsService {
         item.userId === user.id &&
         item.status === 'pending' &&
         item.planId === plan.id &&
-        item.durationId === duration.id &&
+        orderDurationHours(item) === hours &&
         Number(item.baseAmountCents ?? item.amountCents) === priceCents
       )
       .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
@@ -1053,9 +1106,10 @@ export class AccountsService {
       username: user.username,
       planId: plan.id,
       planName: plan.name,
-      durationId: duration.id,
-      durationLabel: duration.label,
-      days: Number(duration.days),
+      durationId,
+      durationLabel,
+      durationHours: hours,
+      days: Math.round((hours / 24) * 100) / 100,
       baseAmountCents: priceCents,
       amountCents: payableCents,
       currency: 'CNY',
@@ -1078,6 +1132,7 @@ export class AccountsService {
       userId: user.id,
       planId,
       durationId,
+      durationHours: hours,
       amountCents: payableCents,
       baseAmountCents: priceCents,
       paymentMethod: order.paymentMethod,
@@ -1088,7 +1143,7 @@ export class AccountsService {
         try {
           const prepay = await createWechatNativeOrder(wechatCfg, {
             outTradeNo: order.id,
-            description: `${plan.name} ${duration.label}`,
+            description: `${plan.name} ${durationLabel}`,
             amountCents: payableCents,
           });
           order.wechatCodeUrl = prepay.codeUrl;
@@ -1163,7 +1218,8 @@ export class AccountsService {
     }
     const method = paymentMethod || order.paymentMethod || 'manual';
     const grantSource = method === 'wechat' ? 'wechat' : method === 'reward' ? 'reward' : (method === 'free' ? 'free' : 'order');
-    this.applyPlanGrant(order.userId, order.planId, order.days, grantSource, {
+    const hours = orderDurationHours(order);
+    this.applyPlanGrant(order.userId, order.planId, hours, grantSource, {
       orderId: order.id,
       actorId,
       actorType,
@@ -1183,7 +1239,7 @@ export class AccountsService {
       orderId: order.id,
       userId: order.userId,
       planId: order.planId,
-      days: order.days,
+      durationHours: hours,
       amountCents: order.amountCents,
       paymentMethod: method,
       transactionId,
@@ -1406,19 +1462,20 @@ export class AccountsService {
     return { order: this.publicOrder(result.order), paid: true, alreadyPaid: result.alreadyPaid, matchedBy, amountCents, transactionId };
   }
 
-  adminGrant(userId, admin, { planId, days, note = '' }) {
+  adminGrant(userId, admin, { planId, hours, days, note = '' } = {}) {
     const user = this.getUser(userId);
     if (!user) throw apiError(404, '用户不存在');
     const plan = this.state.plans[planId];
     if (!plan) throw apiError(400, '套餐不存在');
-    const numDays = Number(days);
-    if (!Number.isFinite(numDays) || numDays <= 0 || numDays > 3650) throw apiError(400, '天数必须在 1-3650 之间');
-    this.applyPlanGrant(userId, planId, numDays, 'admin', { actorId: admin.id, actorType: 'admin', note });
+    const rawHours = hours !== undefined ? hours : (days !== undefined ? Number(days) * 24 : NaN);
+    const numHours = validateDurationHours(Math.round(Number(rawHours)), '时长');
+    this.applyPlanGrant(userId, planId, numHours, 'admin', { actorId: admin.id, actorType: 'admin', note });
     this.store.audit('admin.subscription.grant', {
       actorId: admin.id,
       userId,
       planId,
-      days: numDays,
+      hours: numHours,
+      days: Math.round((numHours / 24) * 100) / 100,
       note: String(note || '').slice(0, 300),
     });
     return user;
@@ -1428,15 +1485,8 @@ export class AccountsService {
   createRedemptionCode(admin, input = {}) {
     const plan = this.state.plans[input.planId];
     if (!plan) throw apiError(400, '套餐不存在');
-    let days = Number(input.days);
-    let durationLabel = `${days}天`;
-    if (input.durationId) {
-      const duration = (plan.durations || []).find((item) => item.id === input.durationId);
-      if (!duration) throw apiError(400, '套餐时长不存在');
-      days = Number(duration.days);
-      durationLabel = duration.label;
-    }
-    if (!Number.isFinite(days) || days <= 0 || days > 3650) throw apiError(400, '时长非法');
+    const hours = validateDurationHours(planDurationHours(plan), '套餐时长');
+    const durationLabel = formatDurationLabel(hours);
     const maxUses = Math.max(1, Math.min(10000, Number(input.maxUses) || 1));
     let expiresAt = null;
     if (input.expiresInDays !== undefined && input.expiresInDays !== null && input.expiresInDays !== '') {
@@ -1451,7 +1501,8 @@ export class AccountsService {
       codeHash: sha256Hex(code),
       codePrefix: code.slice(0, 12),
       planId: plan.id,
-      days: Math.round(days),
+      hours,
+      days: Math.round((hours / 24) * 100) / 100,
       durationLabel,
       maxUses,
       usedCount: 0,
@@ -1464,7 +1515,7 @@ export class AccountsService {
     };
     this.state.redemptionCodes[record.id] = record;
     this.store.save();
-    this.store.audit('redemption_code.create', { actorId: admin.id, codeId: record.id, planId: plan.id, days: record.days, maxUses });
+    this.store.audit('redemption_code.create', { actorId: admin.id, codeId: record.id, planId: plan.id, hours: record.hours, maxUses });
     return { code, record: this.publicCode(record) };
   }
 
@@ -1487,7 +1538,8 @@ export class AccountsService {
     if ((record.usedBy || []).includes(user.id)) throw apiError(400, '你已使用过该兑换码');
     const plan = this.state.plans[record.planId];
     if (!plan) throw apiError(400, '兑换码对应套餐不存在');
-    this.applyPlanGrant(user.id, record.planId, record.days, 'redeem', {
+    const hours = recordDurationHours(record);
+    this.applyPlanGrant(user.id, record.planId, hours, 'redeem', {
       codeId: record.id,
       actorId: user.id,
       actorType: 'user',
@@ -1496,7 +1548,7 @@ export class AccountsService {
     record.usedCount += 1;
     record.usedBy = [...(record.usedBy || []), user.id];
     this.store.save();
-    this.store.audit('redemption_code.redeem', { userId: user.id, codeId: record.id, planId: record.planId, days: record.days });
+    this.store.audit('redemption_code.redeem', { userId: user.id, codeId: record.id, planId: record.planId, hours });
     return { record: this.publicCode(record), entitlement: this.entitlementPublic(user, now) };
   }
 
@@ -1504,6 +1556,9 @@ export class AccountsService {
   updatePlan(planId, patch = {}, admin) {
     const plan = this.state.plans[planId];
     if (!plan) throw apiError(404, '套餐不存在');
+    if (patch.durations !== undefined) {
+      throw apiError(400, '套餐只支持一个时长，请使用 durationHours 和 priceCents');
+    }
     if (patch.name !== undefined) {
       const name = String(patch.name || '').trim();
       if (!name) throw apiError(400, '套餐名不能为空');
@@ -1531,21 +1586,91 @@ export class AccountsService {
       }
       plan.limits = limits;
     }
-    if (patch.durations !== undefined) {
-      if (!Array.isArray(patch.durations)) throw apiError(400, 'durations 必须是数组');
-      const byId = new Map((plan.durations || []).map((item) => [item.id, item]));
-      for (const item of patch.durations) {
-        const def = DURATIONS.find((d) => d.id === item.id);
-        if (!def) throw apiError(400, `未知时长: ${item.id}`);
-        const priceCents = Number(item.priceCents);
-        if (!Number.isFinite(priceCents) || priceCents < 0) throw apiError(400, '价格非法');
-        byId.set(def.id, { ...def, priceCents: Math.round(priceCents) });
-      }
-      plan.durations = DURATIONS.map((def) => byId.get(def.id) || { ...def, priceCents: 0 });
+    if (patch.durationHours !== undefined || patch.hours !== undefined) {
+      const value = patch.durationHours !== undefined ? patch.durationHours : patch.hours;
+      plan.durationHours = validateDurationHours(value, '套餐时长');
+    }
+    if (patch.priceCents !== undefined) {
+      plan.priceCents = validatePriceCents(patch.priceCents);
     }
     this.store.save();
     this.store.audit('admin.plan.update', { actorId: admin.id, planId, fields: Object.keys(patch) });
     return plan;
+  }
+
+  createPlan(input = {}, admin) {
+    const name = String(input.name || '').trim();
+    if (!name) throw apiError(400, '套餐名称不能为空');
+    const requestedId = String(input.id || '').trim().toLowerCase();
+    const id = requestedId || randomId('plan');
+    if (!/^[a-z0-9][a-z0-9_-]{1,39}$/.test(id)) throw apiError(400, '套餐 ID 需为 2-40 位小写字母、数字、下划线或连字符');
+    if (this.state.plans[id]) throw apiError(409, '套餐 ID 已存在');
+    const capabilities = [];
+    if (input.capabilities !== undefined) {
+      if (!Array.isArray(input.capabilities)) throw apiError(400, 'capabilities 必须是数组');
+      for (const cap of input.capabilities) {
+        if (!CAPABILITY_IDS.has(cap)) throw apiError(400, `未知能力 ID: ${cap}`);
+        if (!capabilities.includes(cap)) capabilities.push(cap);
+      }
+    } else {
+      capabilities.push(...BASIC_CAPS);
+    }
+    const limits = { maxClients: 1, maxConcurrentJobs: 1 };
+    if (input.limits !== undefined) {
+      if (!input.limits || typeof input.limits !== 'object') throw apiError(400, 'limits 非法');
+      for (const [key, value] of Object.entries(input.limits)) {
+        if (!['maxClients', 'maxConcurrentJobs'].includes(key)) continue;
+        const num = Number(value);
+        if (!Number.isFinite(num) || num < 0) throw apiError(400, `${key} 必须是非负数字`);
+        limits[key] = Math.floor(num);
+      }
+    }
+    const durationHours = validateDurationHours(input.durationHours !== undefined ? input.durationHours : input.hours, '套餐时长');
+    const priceCents = validatePriceCents(input.priceCents ?? 0);
+    const plan = {
+      id,
+      name: name.slice(0, 60),
+      description: String(input.description || '').slice(0, 300),
+      capabilities,
+      limits,
+      durationHours,
+      priceCents,
+      enabled: input.enabled !== false,
+      createdAt: nowIso(),
+    };
+    this.state.plans[id] = plan;
+    this.store.save();
+    this.store.audit('admin.plan.create', { actorId: admin.id, planId: id, durationHours, priceCents });
+    return plan;
+  }
+
+  deletePlan(planId, admin) {
+    const plan = this.state.plans[planId];
+    if (!plan) throw apiError(404, '套餐不存在');
+    if (Object.keys(this.state.plans).length <= 1) throw apiError(400, '至少保留一个套餐');
+    if (this.state.settings.trialPlanId === planId) {
+      throw apiError(400, '该套餐正在作为试用套餐使用，请先在系统设置中修改试用套餐');
+    }
+    const now = nowSec();
+    const activeUsers = Object.values(this.state.users).filter((user) => {
+      if (user.subscription?.planId === planId && Number(user.subscription.expiresAt) > now) return true;
+      if (user.role !== 'admin' && user.trialPlanId === planId && Number(user.trialEndsAt) > now) return true;
+      return false;
+    });
+    if (activeUsers.length) throw apiError(400, `仍有 ${activeUsers.length} 个用户正在使用该套餐，不能删除`);
+    const pendingOrders = Object.values(this.state.orders || {}).filter((order) => order.planId === planId && order.status === 'pending');
+    if (pendingOrders.length) throw apiError(400, '该套餐存在待支付订单，不能删除');
+    const unusedCodes = Object.values(this.state.redemptionCodes || {}).filter((record) =>
+      record.planId === planId &&
+      !record.revoked &&
+      Number(record.usedCount || 0) < Number(record.maxUses || 1) &&
+      (!record.expiresAt || Number(record.expiresAt) > now)
+    );
+    if (unusedCodes.length) throw apiError(400, '该套餐存在未使用的兑换码，不能删除');
+    delete this.state.plans[planId];
+    this.store.save();
+    this.store.audit('admin.plan.delete', { actorId: admin.id, planId });
+    return { id: planId };
   }
 
   getSettings() {

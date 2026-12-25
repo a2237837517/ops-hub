@@ -145,12 +145,14 @@ test('accounts module: user trial, token contract, order payment and redemption'
   const orderRes = await call(base, '/api/orders', {
     method: 'POST',
     token: aliceToken,
-    body: { planId: 'pro', durationId: '7d' },
+    body: { planId: 'pro' },
   });
   assert.equal(orderRes.status, 200);
   const order = orderRes.data.order;
   assert.equal(order.status, 'pending');
-  assert.equal(order.amountCents, 2500);
+  assert.equal(order.amountCents, 500);
+  assert.equal(order.durationHours, 24);
+  assert.equal(order.durationLabel, '24 小时（1 天）');
 
   const pay = await call(base, `/api/admin/orders/${order.id}/pay`, {
     method: 'POST',
@@ -172,7 +174,7 @@ test('accounts module: user trial, token contract, order payment and redemption'
   assert.equal(mePaid.data.entitlement.kind, 'paid');
   assert.equal(mePaid.data.entitlement.planId, 'pro');
   assert.ok(mePaid.data.entitlement.capabilities.includes('file.transfer'));
-  assert.ok(mePaid.data.entitlement.daysLeft >= 6);
+  assert.ok(mePaid.data.entitlement.hoursLeft >= 23);
   const paidUntil = mePaid.data.entitlement.expiresAtSec;
 
   const tokenPaid = await call(base, '/api/token', { method: 'POST', token: aliceToken });
@@ -184,7 +186,7 @@ test('accounts module: user trial, token contract, order payment and redemption'
   const codeRes = await call(base, '/api/admin/redemption-codes', {
     method: 'POST',
     token: adminToken,
-    body: { planId: 'pro', durationId: '5d', maxUses: 1, expiresInDays: 30 },
+    body: { planId: 'pro', maxUses: 1, expiresInDays: 30 },
   });
   assert.equal(codeRes.status, 200);
   assert.match(codeRes.data.code, /^OPS-/);
@@ -195,7 +197,7 @@ test('accounts module: user trial, token contract, order payment and redemption'
   });
   assert.equal(redeem.status, 200);
   const meAfter = await call(base, '/api/me', { token: aliceToken });
-  assert.ok(meAfter.data.entitlement.expiresAtSec >= paidUntil + 5 * 86400 - 5);
+  assert.ok(meAfter.data.entitlement.expiresAtSec >= paidUntil + 24 * 3600 - 5);
   const reuse = await call(base, '/api/redeem', {
     method: 'POST',
     token: aliceToken,
@@ -241,12 +243,15 @@ test('accounts module: disabled user, password reset and plan editing', async (t
       name: '基础版+',
       capabilities: ['client.list', 'terminal.exec'],
       limits: { maxClients: 2, maxConcurrentJobs: 2 },
-      durations: [{ id: '1d', priceCents: 123 }],
+      durationHours: 48,
+      priceCents: 123,
     },
   });
   assert.equal(planUpdate.status, 200);
   assert.equal(planUpdate.data.plan.name, '基础版+');
-  assert.equal(planUpdate.data.plan.durations.find((d) => d.id === '1d').priceCents, 123);
+  assert.equal(planUpdate.data.plan.durationHours, 48);
+  assert.equal(planUpdate.data.plan.durationLabel, '48 小时（2 天）');
+  assert.equal(planUpdate.data.plan.priceCents, 123);
   const plans = await call(base, '/api/plans');
   assert.equal(plans.data.plans.find((p) => p.id === 'basic').name, '基础版+');
 

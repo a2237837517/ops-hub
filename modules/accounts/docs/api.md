@@ -80,16 +80,13 @@
 
 ### 2.3 `GET /api/catalog`
 
-返回能力目录、时长目录、对外核心地址、试用设置和微信支付是否可用。
+返回能力目录、对外核心地址、试用设置和微信支付是否可用。
 
 ```json
 {
   "success": true,
   "capabilities": [
     { "id": "mcp.invoke", "name": "MCP 接口调用", "description": "通过 MCP 协议调用远程运维工具", "group": "基础" }
-  ],
-  "durations": [
-    { "id": "7d", "label": "7天", "days": 7 }
   ],
   "core": {
     "agentUrl": "wss://accounts.example.com/accounts/agent",
@@ -116,15 +113,13 @@
       "description": "多客户端、文件传输、持久会话与高级能力",
       "capabilities": ["client.list", "client.info", "client.manage", "agent.install", "terminal.exec", "file.read", "file.write", "job.manage", "mcp.invoke", "terminal.session", "file.transfer", "orchestration.run"],
       "limits": { "maxClients": 5, "maxConcurrentJobs": 5 },
-      "durations": [
-        { "id": "1d", "label": "1天", "days": 1, "priceCents": 500 },
-        { "id": "7d", "label": "7天", "days": 7, "priceCents": 2500 }
-      ],
+      "durationHours": 24,
+      "durationLabel": "24 小时（1 天）",
+      "priceCents": 500,
       "enabled": true
     }
   ],
   "capabilities": [],
-  "durations": [],
   "core": { "agentUrl": "wss://accounts.example.com/accounts/agent", "downloadsUrl": "https://accounts.example.com/accounts/downloads/" },
   "settings": { "trialDays": 7, "trialPlanId": "basic" },
   "payment": { "wechatPayConfigured": false }
@@ -482,12 +477,12 @@
 
 ### 3.11 `POST /api/orders`
 
-创建订阅订单；**相同用户 + 套餐 + 时长 + 金额的待支付订单会复用，不重复创建**。
+创建订阅订单；套餐只有一个时长（按小时存储），**相同用户 + 同套餐 + 同金额的待支付订单会复用，不重复创建**。
 
 请求：
 
 ```json
-{ "planId": "pro", "durationId": "7d", "paymentMethod": "auto" }
+{ "planId": "pro", "paymentMethod": "auto" }
 ```
 
 - `paymentMethod` 可选：`auto`（默认）或 `manual`；
@@ -506,10 +501,11 @@
     "username": "demo",
     "planId": "pro",
     "planName": "专业版",
-    "durationId": "7d",
-    "durationLabel": "7天",
-    "days": 7,
-    "amountCents": 2500,
+    "durationId": "24h",
+    "durationLabel": "24 小时（1 天）",
+    "durationHours": 24,
+    "days": 1,
+    "amountCents": 500,
     "currency": "CNY",
     "status": "pending",
     "createdAt": "2026-12-24T13:00:00.000Z",
@@ -529,12 +525,12 @@
 
 订单去重/复用规则：
 
-- 同一用户、同一套餐、同一时长、同一金额、同一支付方式已有 `pending` 订单时，返回已有订单并设置 `reused: true`；
+- 同一用户、同一套餐、同一金额、同一支付方式已有 `pending` 订单时，返回已有订单并设置 `reused: true`；
 - 微信支付订单预支付码在 110 分钟内复用；预支付正在并发创建时等待同一 promise，共享同一个支付码；
 - 微信支付码过期/失效，或支付方式变更（例如刚启用/停用微信支付）时，自动关闭旧待支付单（`status=cancelled`，记录 `order.auto_cancel` 审计）后创建新单；
 - 历史遗留的重复待支付单在下次点击时只保留最新可用一笔，其余自动关闭。
 
-错误：套餐/时长不存在 `400`，微信预支付失败 `502 WECHAT_CREATE_FAILED`（订单被标记为 `failed` 并写入 `paymentError`）。
+错误：套餐不存在或已停用 `400`，微信预支付失败 `502 WECHAT_CREATE_FAILED`（订单被标记为 `failed` 并写入 `paymentError`）。
 
 ### 3.12 `GET /api/orders/:id`
 
@@ -573,7 +569,7 @@
 ```json
 {
   "success": true,
-  "record": { "id": "code_xxx", "codePrefix": "OPS-XXXXXXXX", "planId": "pro", "days": 7, "usedCount": 1, "maxUses": 10, "usedBy": ["usr_xxx"], "expiresAt": null, "note": "" },
+  "record": { "id": "code_xxx", "codePrefix": "OPS-XXXXXXXX", "planId": "pro", "hours": 24, "days": 1, "durationLabel": "24 小时（1 天）", "usedCount": 1, "maxUses": 10, "usedBy": ["usr_xxx"], "expiresAt": null, "note": "" },
   "entitlement": { "kind": "paid", "active": true, "planId": "pro", "planName": "专业版" },
   "user": { ... }
 }
@@ -593,7 +589,7 @@
 | POST | `/api/admin/users` | `{ username?, password?, displayName?, email?, role?: "admin"\|"user", trialDays? }` | `{ success, user, initialPassword }`；`username` 留空时默认等于 `email`；`password` 为空时自动生成 14 位初始密码并返回 `initialPassword`；新用户默认带套餐试用 |
 | PATCH | `/api/admin/users/:id` | `{ displayName?, email?, role?, status? }` | `{ success, user }`；`status` 为 `active`/`disabled`；禁用会清空会话；不能取消/禁用自己 |
 | POST | `/api/admin/users/:id/reset-password` | `{ password? }` | `{ success, user, initialPassword }`；留空自动生成；会清空该用户会话；密码至少 8 位 |
-| POST | `/api/admin/users/:id/grant` | `{ planId, days, note? }` | `{ success, user }`；管理员手动开通/延期，写来源 `admin` 的订阅记录与审计日志；`days` 1–3650 |
+| POST | `/api/admin/users/:id/grant` | `{ planId, hours, note? }` | `{ success, user }`；管理员手动开通/延期，写来源 `admin` 的订阅记录与审计日志；`hours` 为 1–87600 的整数小时（24 = 1 天；旧参数 `days` 仍兼容） |
 
 ### 4.2 订单与订阅记录
 
@@ -610,47 +606,45 @@
 
 | 方法 | 路径 | 请求体/查询 | 说明 |
 |---|---|---|---|
-| GET | `/api/admin/plans` | - | 返回所有套餐（含停用）、`capabilities` 目录、`durations` 目录 |
+| GET | `/api/admin/plans` | - | 返回所有套餐（含停用）、`capabilities` 目录 |
+| POST | `/api/admin/plans` | 见下 | 新增套餐并返回 `{ success, plan }` |
 | PUT | `/api/admin/plans/:id` | 见下 | 更新套餐并返回 `{ success, plan }` |
+| DELETE | `/api/admin/plans/:id` | - | 删除未被使用/待支付订单/未使用兑换码/试用套餐占用的套餐，返回 `{ success, id }` |
 | GET | `/api/admin/redemption-codes` | - | `{ success, codes: [PublicCode] }` |
 | POST | `/api/admin/redemption-codes` | 见下 | `{ success, code, record }`；`code` 仅创建设置返回，存储只保存 hash |
 
-`PUT /api/admin/plans/:id` 可更新字段：
+`POST /api/admin/plans` 新增套餐；`PUT /api/admin/plans/:id` 可更新任意字段。每个套餐只有一个时长：
 
 ```json
 {
-  "name": "专业版",
+  "name": "小时版",
   "description": "...",
   "enabled": true,
   "capabilities": ["client.list", "mcp.invoke"],
   "limits": { "maxClients": 5, "maxConcurrentJobs": 5 },
-  "durations": [
-    { "id": "1d", "priceCents": 500 },
-    { "id": "5d", "priceCents": 2000 },
-    { "id": "7d", "priceCents": 2500 },
-    { "id": "1m", "priceCents": 6800 },
-    { "id": "1y", "priceCents": 59800 }
-  ]
+  "durationHours": 24,
+  "priceCents": 500
 }
 ```
 
+- `durationHours` 为 1–87600 的整数小时（24 = 1 天），返回会附带 `durationLabel`（如 `24 小时（1 天）`）；
+- `priceCents` 为非负整数（分）；
 - `capabilities` 必须是能力目录中的 ID；
 - `limits` 仅接受 `maxClients`、`maxConcurrentJobs`，非负整数；
-- `durations` 只更新给定项，未给出的时长保留原价；价格 `priceCents` 为非负整数（分）。
+- 不再支持旧的 `durations` 数组，传入返回 `400`。
 
 `POST /api/admin/redemption-codes` 请求：
 
 ```json
 {
   "planId": "pro",
-  "durationId": "7d",
   "maxUses": 10,
   "expiresInDays": 30,
   "note": "活动赠送"
 }
 ```
 
-也可以用 `{ "planId": "pro", "days": 7 }` 指定天数；`maxUses` 1–10000（默认 1）；`expiresInDays` 可选（不填永不过期）。兑换码格式 `OPS-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX`，大小写不敏感。
+兑换码直接使用所选套餐的唯一时长（`durationHours`）；`maxUses` 1–10000（默认 1）；`expiresInDays` 可选（不填永不过期）。兑换码格式 `OPS-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX`，大小写不敏感。
 
 ### 4.4 系统设置
 
@@ -772,7 +766,7 @@
 
 - 管理后台「收款设置 → 微信打赏码收款」上传收款码并启用后，`POST /api/orders` 创建订单的 `paymentMethod` 为 `reward`；
 - 订单 `baseAmountCents` 为套餐原价，`amountCents` 为实际应付金额（原价 + `minOffsetCents` ~ `maxOffsetCents` 的随机分尾数），并在当前待支付/近 24 小时订单中保持唯一；
-- 同一用户重复点击相同套餐/时长会复用同一个待支付订单及金额（`reused=true`）；
+- 同一用户重复点击相同套餐会复用同一个待支付订单及金额（`reused=true`）；
 - 订单列表页可点击「打开付款码」重新打开弹窗；页面轮询订单状态，到账后自动提示成功并刷新订阅。
 
 **到账回调 `POST /api/payments/reward/notify`**
@@ -901,7 +895,9 @@ Payload 示例：
 | `description` | string | 描述 |
 | `capabilities` | string[] | 能力 ID 列表 |
 | `limits` | object | `maxClients`、`maxConcurrentJobs` |
-| `durations` | array | `{ id, label, days, priceCents }` |
+| `durationHours` | number | 唯一时长（小时，24 = 1 天） |
+| `durationLabel` | string | 展示文本，如 `24 小时（1 天）` |
+| `priceCents` | number | 价格（分） |
 | `enabled` | boolean | 是否启用 |
 
 ### 7.2 Order
@@ -911,7 +907,7 @@ Payload 示例：
 | `id` | string | `ord_...` |
 | `userId` / `username` | string | 下单用户 |
 | `planId` / `planName` | string | 套餐 |
-| `durationId` / `durationLabel` / `days` | string/number | 时长 |
+| `durationId` / `durationLabel` / `durationHours` / `days` | string/number | 时长（`durationHours` 为小时，`days` 兼容保留） |
 | `amountCents` / `currency` | number/string | 金额（分），默认 `CNY` |
 | `status` | string | `pending` / `paid` / `cancelled` / `failed` |
 | `paymentMethod` | string | `manual` / `wechat` / `free` |
@@ -929,7 +925,7 @@ Payload 示例：
 | 字段 | 说明 |
 |---|---|
 | `id`, `userId`, `username` | 记录标识和用户 |
-| `planId`, `planName`, `days` | 套餐和时长 |
+| `planId`, `planName`, `hours`, `days`, `durationLabel` | 套餐和时长 |
 | `source`, `sourceLabel` | 来源和中文标签 |
 | `orderId`, `codeId`, `actorId`, `actorType` | 关联订单/兑换码/操作者 |
 | `note` | 备注/说明 |
@@ -939,12 +935,12 @@ Payload 示例：
 ### 7.4 User / Entitlement
 
 - `User` 字段：`id`、`username`、`email`、`displayName`、`role`（`admin`/`user`）、`status`（`active`/`disabled`）、`createdAt`、`updatedAt`、`trialPlanId`、`trialEndsAt`、`subscription`（套餐/开始/到期/来源/更新时间）、`entitlement`；
-- `Entitlement` 字段：`kind`（`admin` / `paid` / `trial` / `expired`）、`active`、`isTrial`、`planId`、`planName`、`expiresAt`、`expiresAtSec`、`daysLeft`、`limits`、`capabilities`（已启用能力 ID）、`capabilityDetails`（目录项含 `enabled`、`exp`）。
+- `Entitlement` 字段：`kind`（`admin` / `paid` / `trial` / `expired`）、`active`、`isTrial`、`planId`、`planName`、`expiresAt`、`expiresAtSec`、`daysLeft`、`hoursLeft`、`limits`、`capabilities`（已启用能力 ID）、`capabilityDetails`（目录项含 `enabled`、`exp`）。
 
 ### 7.5 McpKey / RedemptionCode / Settings
 
 - `McpKey` 公开字段：`id`、`keyPrefix`、`label`、`createdAt`、`lastUsedAt`、`expiresAt`、`revokedAt`、`active`；明文 Key 仅创建时返回，服务端只存 SHA-256。
-- `RedemptionCode` 公开字段：`id`、`codePrefix`、`planId`、`days`、`durationLabel`、`maxUses`、`usedCount`、`usedBy`、`expiresAt`、`createdAt`、`createdBy`、`note`、`revoked`；兑换码明文仅创建时返回，服务端只存哈希。
+- `RedemptionCode` 公开字段：`id`、`codePrefix`、`planId`、`hours`、`days`、`durationLabel`、`maxUses`、`usedCount`、`usedBy`、`expiresAt`、`createdAt`、`createdBy`、`note`、`revoked`；兑换码明文仅创建时返回，服务端只存哈希。
 - `Settings` 字段见 4.4；敏感字段（SMTP 密码、微信 APIv3Key/私钥/平台公钥）读取时脱敏为 `""`，并返回 `hasPassword`/`hasApiV3Key`/`hasMerchantPrivateKey`/`hasPlatformPublicKey`。
 
 ## 8. 错误码与状态码

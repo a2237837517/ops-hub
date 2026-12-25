@@ -53,6 +53,23 @@ export class AccountsStore {
     if (!state.plans || typeof state.plans !== 'object' || !Object.keys(state.plans).length) {
       state.plans = this._defaultPlans();
     }
+    // 旧套餐有多个固定时长（1d/5d/7d/1m/1y）；迁移为单时长+单价格（按小时存）。
+    for (const plan of Object.values(state.plans)) {
+      if (!plan || typeof plan !== 'object') continue;
+      let hours = Number(plan.durationHours);
+      let priceCents = Number(plan.priceCents);
+      if (!Number.isFinite(hours) || hours <= 0) {
+        const legacy = Array.isArray(plan.durations) ? plan.durations : [];
+        const picked = legacy.find((item) => item && item.id === '1d') || legacy[0];
+        const days = Number(picked?.days);
+        hours = Number.isFinite(days) && days > 0 ? Math.round(days * 24) : 24;
+        const legacyPrice = Number(picked?.priceCents);
+        priceCents = Number.isFinite(legacyPrice) && legacyPrice >= 0 ? Math.round(legacyPrice) : 0;
+      }
+      plan.durationHours = Math.max(1, Math.min(3650 * 24, Math.round(hours)));
+      plan.priceCents = Number.isFinite(priceCents) && priceCents >= 0 ? Math.round(priceCents) : 0;
+      delete plan.durations;
+    }
     if (!state.orders || typeof state.orders !== 'object') state.orders = {};
     if (!state.redemptionCodes || typeof state.redemptionCodes !== 'object') state.redemptionCodes = {};
     if (!state.mcpKeys || typeof state.mcpKeys !== 'object') state.mcpKeys = {};

@@ -63,7 +63,7 @@ Ops Hub 原本是单管理员工具的模型：核心使用 `adminToken` / `mcpT
 | `modules/accounts/backend/wechat-pay.js` | 微信支付 APIv3：请求签名、Native 下单、查单、回调验签、AES-256-GCM 解密 |
 | `modules/accounts/backend/agent-package.js` | 用户专属安装包：拉取/缓存源包、注入 `config.json`、私有链接与过期清理 |
 | `modules/accounts/backend/public-urls.js` | 生成客户侧公开 URL（agent/downloads），隐藏真实上游地址 |
-| `modules/accounts/backend/catalog.js` | 能力目录、时长目录、默认套餐定义 |
+| `modules/accounts/backend/catalog.js` | 能力目录、默认套餐定义与小时时长格式化 |
 | `modules/accounts/backend/config.js` | 默认配置、配置加载 |
 | `modules/accounts/frontend/` | SPA：登录/注册、概览、订阅、我的订单、用户/订单/套餐/兑换码/系统设置/审计管理 |
 | `modules/accounts/docs/` | 本设计说明与接口文档 |
@@ -116,9 +116,9 @@ Ops Hub 原本是单管理员工具的模型：核心使用 `adminToken` / `mcpT
 
 ### 4.2 开通、续费与降级
 
-`applyPlanGrant(userId, planId, days, source, meta)` 统一处理所有权益变更：
+`applyPlanGrant(userId, planId, durationHours, source, meta)` 统一处理所有权益变更（按小时计算到期时间）：
 
-- 当前订阅有效且 **同套餐**：新到期时间 = 原到期时间 + 天数（续费顺延）；
+- 当前订阅有效且 **同套餐**：新到期时间 = 原到期时间 + 小时数（续费顺延）；
 - 当前订阅有效但换套餐：从当前时间开始计算新套餐期限，开始时间当前时间；
 - 当前订阅已过期/无订阅：从当前时间开始计算；
 - 写入用户 `subscription`（planId/startsAt/expiresAt/source/orderId/updatedAt）并生成一条 `subscriptionRecords` 订阅记录。
@@ -153,7 +153,7 @@ Ops Hub 原本是单管理员工具的模型：核心使用 `adminToken` / `mcpT
 
 ### 6.1 套餐与能力
 
-默认两档：基础版（`basic`，基础能力，1 客户端/1 并发任务）和专业版（`pro`，额外 `terminal.session`、`file.transfer`、`orchestration.run`，5 客户端/5 并发任务）；两档都包含 `mcp.invoke`。价格用分存储，后台可在线改名称/描述/能力/limits/时长价格/启停。当前线上价格、能力与后台配置以 `accounts.json` 为准。
+默认两档：基础版（`basic`，基础能力，1 客户端/1 并发任务）和专业版（`pro`，额外 `terminal.session`、`file.transfer`、`orchestration.run`，5 客户端/5 并发任务）；两档都包含 `mcp.invoke`。每个套餐只有一个时长（按小时存储，24 小时 = 1 天），后台可新增/修改/删除套餐并在线改名称/描述/能力/limits/时长/价格/启停。当前线上价格、能力与后台配置以 `accounts.json` 为准。
 
 ### 6.2 订单状态机
 
@@ -171,11 +171,11 @@ POST /api/orders
 - 管理员确认收款/微信回调/查单最终都调用 `_applyOrderPaid`：检查订单不存在/已支付幂等/已取消拒绝 → `applyPlanGrant` 对应来源并写订阅记录 → 更新订单状态、paidAt、交易号、备注、审计；
 - 微信回调额外做：平台验签、AES-256-GCM 解密、`out_trade_no` 查单、商户号/AppID/金额校验；重复回调直接幂等；
 - 未配置微信支付时，下单创建 `manual` 订单并提示管理员确认收款；后台订单管理可「标记已支付」或「取消」；
-- 后台也可管理兑换码（按套餐/时长/次数/过期天数生成，服务端只存哈希，同一用户不可重复兑换同一码）。
+- 后台也可管理兑换码（按套餐的唯一时长、次数/过期天数生成，服务端只存哈希，同一用户不可重复兑换同一码）。
 
 ### 6.3 重复点击与订单复用（防重复下单）
 
-`createOrder` 对同一用户、同套餐、同时长、同金额的待支付订单做幂等复用：
+`createOrder` 对同一用户、同套餐、同金额的待支付订单做幂等复用：
 
 - 手动订单：直接返回最新待支付订单（`reused=true`），并关闭历史遗留的同键重复待支付单；
 - 微信订单：若预支付码在 110 分钟内则复用；若正在并发调用微信预支付，第二个请求等待同一个 in-flight promise，共享同一订单与二维码，不会重复发起微信下单；

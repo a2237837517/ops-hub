@@ -15,15 +15,7 @@ export const CATALOG = [
   { id: 'proxy.manage', name: '代理与隧道', description: '代理管理、端口转发、隧道（预留，当前仅平台管理员）', group: '高级' },
 ];
 
-export const DURATIONS = [
-  { id: '1d', label: '1天', days: 1 },
-  { id: '5d', label: '5天', days: 5 },
-  { id: '7d', label: '7天', days: 7 },
-  { id: '1m', label: '1个月', days: 30 },
-  { id: '1y', label: '1年', days: 365 },
-];
-
-const BASIC_CAPS = [
+export const BASIC_CAPS = [
   'client.list',
   'client.info',
   'client.manage',
@@ -35,14 +27,7 @@ const BASIC_CAPS = [
   'mcp.invoke',
 ];
 
-const PRO_CAPS = [...BASIC_CAPS, 'terminal.session', 'file.transfer', 'orchestration.run'];
-
-function durationsWithPrices(prices) {
-  return DURATIONS.map((item) => ({
-    ...item,
-    priceCents: prices[item.id] ?? 0,
-  }));
-}
+export const PRO_CAPS = [...BASIC_CAPS, 'terminal.session', 'file.transfer', 'orchestration.run'];
 
 export const DEFAULT_PLANS = [
   {
@@ -51,7 +36,8 @@ export const DEFAULT_PLANS = [
     description: '适合个人体验与轻量远程运维',
     capabilities: BASIC_CAPS,
     limits: { maxClients: 1, maxConcurrentJobs: 1 },
-    durations: durationsWithPrices({ '1d': 200, '5d': 800, '7d': 1000, '1m': 3000, '1y': 29900 }),
+    durationHours: 24,
+    priceCents: 200,
     enabled: true,
   },
   {
@@ -60,13 +46,18 @@ export const DEFAULT_PLANS = [
     description: '多客户端、文件传输、持久会话与高级能力',
     capabilities: PRO_CAPS,
     limits: { maxClients: 5, maxConcurrentJobs: 5 },
-    durations: durationsWithPrices({ '1d': 500, '5d': 2000, '7d': 2500, '1m': 6800, '1y': 59800 }),
+    durationHours: 24,
+    priceCents: 500,
     enabled: true,
   },
 ];
 
 export const CAPABILITY_IDS = new Set(CATALOG.map((item) => item.id));
 
-export function durationById(id) {
-  return DURATIONS.find((item) => item.id === id) || null;
+// 套餐只有一个时长，统一按小时存储；展示时 24 小时折算成 1 天。
+export function formatDurationLabel(hours) {
+  const value = Math.round(Number(hours) || 0);
+  if (value <= 0) return '-';
+  if (value % 24 === 0) return `${value} 小时（${value / 24} 天）`;
+  return `${value} 小时`;
 }

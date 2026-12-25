@@ -8,7 +8,6 @@ const state = {
   core: null,
   plans: [],
   catalog: [],
-  durations: [],
   orders: [],
   adminUsers: [],
   adminOrders: [],
@@ -128,12 +127,35 @@ function fmtMoney(cents) {
   return `¥${(n / 100).toFixed(n % 100 === 0 ? 0 : 2)}`;
 }
 
-function durationLabel(seconds) {
-  const s = Number(seconds) || 0;
-  if (s <= 0) return '-';
-  if (s < 3600) return `${Math.ceil(s / 60)} 分钟`;
-  if (s < 86400) return `${Math.round(s / 3600)} 小时`;
-  return `${Math.round(s / 86400)} 天`;
+function itemDurationHours(item) {
+  const hours = Number(item?.durationHours ?? item?.hours);
+  if (Number.isFinite(hours) && hours > 0) return Math.round(hours);
+  const days = Number(item?.days);
+  if (Number.isFinite(days) && days > 0) return Math.max(1, Math.round(days * 24));
+  return 0;
+}
+
+function formatHoursShort(hours) {
+  const total = Math.max(0, Math.round(Number(hours) || 0));
+  if (!total) return '0 小时';
+  const days = Math.floor(total / 24);
+  const rem = total % 24;
+  if (!days) return `${rem} 小时`;
+  if (!rem) return `${days} 天`;
+  return `${days} 天 ${rem} 小时`;
+}
+
+function formatDurationHours(hours) {
+  const total = Math.max(0, Math.round(Number(hours) || 0));
+  if (!total) return '-';
+  if (total % 24 === 0) return `${total} 小时（${total / 24} 天）`;
+  return `${total} 小时`;
+}
+
+function itemDurationText(item) {
+  const hours = itemDurationHours(item);
+  if (hours > 0) return formatDurationHours(hours);
+  return item?.durationLabel || '-';
 }
 
 function statusBadge(entitlement) {
@@ -217,7 +239,6 @@ async function loadAuthConfig() {
 async function loadBase() {
   const [catalog, plans] = await Promise.all([api('catalog'), api('plans')]);
   state.catalog = catalog.capabilities || [];
-  state.durations = catalog.durations || [];
   state.plans = plans.plans || [];
   state.settings = plans.settings || null;
   state.core = plans.core || catalog.core || null;
@@ -283,7 +304,6 @@ async function refreshAdminData(tab) {
     const data = await api('admin/plans');
     state.adminPlans = data.plans || [];
     state.adminCatalog = data.capabilities || [];
-    state.durations = data.durations || state.durations;
   }
   if (tab === 'admin-codes') state.codes = (await api('admin/redemption-codes')).codes || [];
   if (tab === 'admin-settings' || tab === 'admin-payments') state.adminSettings = (await api('admin/settings')).settings || {};
@@ -536,7 +556,7 @@ function renderGuide() {
     },
     {
       title: '开通或续费订阅',
-      body: '<p>在「订阅」选择套餐和时长，用微信扫码并按弹窗金额付款即可自动开通；也可使用兑换码开通。到期前续费会从当前到期时间顺延。</p>',
+      body: '<p>在「订阅」选择套餐，用微信扫码并按弹窗金额付款即可自动开通；也可使用兑换码开通。到期前续费会从当前到期时间顺延。</p>',
     },
     {
       title: '连接 AI（MCP）',
@@ -821,11 +841,11 @@ function renderSubscription() {
   const expiryLine = ent.kind === 'admin'
     ? '管理员拥有全部能力'
     : ent.active
-      ? `到期时间：${fmtDate(ent.expiresAt)}（剩余 ${ent.daysLeft ?? '-'} 天）`
+      ? `到期时间：${fmtDate(ent.expiresAt)}（剩余 ${formatHoursShort(ent.hoursLeft ?? (Number(ent.daysLeft) || 0) * 24)}）`
       : '免费试用/订阅已过期，请购买订阅或使用兑换码开通。';
   return `
     <div class="page-head">
-      <div><h2>订阅</h2><p>查看当前订阅、使用兑换码开通，或选择套餐时长购买。</p></div>
+      <div><h2>订阅</h2><p>查看当前订阅、使用兑换码开通，或选择套餐购买。</p></div>
       <button class="btn" data-action="reload">刷新</button>
     </div>
 
@@ -860,16 +880,12 @@ function renderSubscription() {
             </div>
             <div class="desc">${esc(plan.description || '')}</div>
             <div class="muted small">客户端 ${plan.limits?.maxClients ?? '-'} 个 · 并发任务 ${plan.limits?.maxConcurrentJobs ?? '-'}</div>
-            <div>
-              ${(plan.durations || []).map((dur) => `
-                <div class="duration-row">
-                  <span>${esc(dur.label)}</span>
-                  <span style="display:flex;align-items:center;gap:8px">
-                    <span class="price">${esc(fmtMoney(dur.priceCents))}</span>
-                    <button class="btn small primary" data-buy-plan="${esc(plan.id)}" data-buy-duration="${esc(dur.id)}">订阅</button>
-                  </span>
-                </div>
-              `).join('')}
+            <div class="duration-row">
+              <span>${esc(plan.durationLabel || formatDurationHours(plan.durationHours))}</span>
+              <span style="display:flex;align-items:center;gap:8px">
+                <span class="price">${esc(fmtMoney(plan.priceCents))}</span>
+                <button class="btn small primary" data-buy-plan="${esc(plan.id)}">订阅</button>
+              </span>
             </div>
           </div>
         `).join('')}
@@ -895,7 +911,7 @@ function renderOrders() {
               <tr>
                 <td class="mono">${esc(order.id)}</td>
                 <td>${esc(order.planName || order.planId)}</td>
-                <td>${esc(order.durationLabel)}（${order.days} 天）</td>
+                <td>${esc(itemDurationText(order))}</td>
                 <td>${esc(fmtMoney(order.amountCents))}</td>
                 <td>${esc(paymentMethodLabel(order.paymentMethod))}</td>
                 <td>
@@ -928,7 +944,7 @@ function renderOrders() {
               <tr>
                 <td>${esc(fmtDate(record.createdAt))}</td>
                 <td>${esc(record.planName || record.planId)}</td>
-                <td>${esc(record.days)} 天</td>
+                <td>${esc(itemDurationText(record))}</td>
                 <td><span class="badge ${record.source === 'admin' ? 'purple' : record.source === 'wechat' || record.source === 'order' ? 'green' : 'blue'}">${esc(record.sourceLabel || record.source)}</span></td>
                 <td>${esc(record.note || '-')}${record.orderId ? `<div class="muted small mono">订单 ${esc(record.orderId)}</div>` : ''}</td>
                 <td>${esc(record.afterExpiresAt ? fmtDate(record.afterExpiresAt) : '-')}</td>
@@ -1017,7 +1033,7 @@ function renderAdminOrders() {
                 <td class="mono">${esc(order.id)}</td>
                 <td>${esc(order.username || order.userId)}</td>
                 <td>${esc(order.planName || order.planId)}</td>
-                <td>${esc(order.durationLabel)}（${order.days} 天）</td>
+                <td>${esc(itemDurationText(order))}</td>
                 <td>${esc(fmtMoney(order.amountCents))}</td>
                 <td>${esc(paymentMethodLabel(order.paymentMethod))}</td>
                 <td>
@@ -1054,7 +1070,7 @@ function renderAdminOrders() {
                 <td>${esc(fmtDate(record.createdAt))}</td>
                 <td>${esc(record.username || record.userId)}</td>
                 <td>${esc(record.planName || record.planId)}</td>
-                <td>${esc(record.days)} 天</td>
+                <td>${esc(itemDurationText(record))}</td>
                 <td><span class="badge ${record.source === 'admin' ? 'purple' : record.source === 'wechat' || record.source === 'order' ? 'green' : 'blue'}">${esc(record.sourceLabel || record.source)}</span></td>
                 <td>${esc(record.note || '-')}${record.orderId ? `<div class="muted small mono">订单 ${esc(record.orderId)}</div>` : ''}</td>
                 <td>${esc(record.afterExpiresAt ? fmtDate(record.afterExpiresAt) : '-')}</td>
@@ -1070,41 +1086,39 @@ function renderAdminOrders() {
 function renderAdminPlans() {
   return `
     <div class="page-head">
-      <div><h2>套餐管理</h2><p>修改套餐名称、能力、配额和各时长价格；配置即时生效。</p></div>
+      <div><h2>套餐管理</h2><p>新增、修改或删除套餐；每个套餐只设置一个时长，按小时填写（24 小时 = 1 天），保存后立即生效。</p></div>
+      <button class="btn primary" data-action="create-plan">新增套餐</button>
     </div>
-    ${state.adminPlans.map((plan) => `
-      <div class="card">
-        <form data-plan-form="${esc(plan.id)}">
-          <div class="form-row" style="margin-bottom:10px">
-            <div class="field" style="flex:1;min-width:180px"><label>套餐名称</label><input type="text" name="name" value="${esc(plan.name)}" required /></div>
-            <div class="field" style="flex:2;min-width:240px"><label>描述</label><input type="text" name="description" value="${esc(plan.description || '')}" /></div>
-            <div class="field"><label>客户端上限</label><input type="number" name="maxClients" min="0" value="${esc(plan.limits?.maxClients ?? 0)}" /></div>
-            <div class="field"><label>并发任务</label><input type="number" name="maxConcurrentJobs" min="0" value="${esc(plan.limits?.maxConcurrentJobs ?? 0)}" /></div>
-            <label style="display:flex;align-items:center;gap:6px;font-size:13px;margin-bottom:9px"><input type="checkbox" name="enabled" ${plan.enabled !== false ? 'checked' : ''} /> 启用</label>
-            <button class="btn primary" type="submit">保存</button>
-          </div>
-          <div style="margin-bottom:12px">
-            <div class="muted small" style="margin-bottom:6px">包含能力</div>
-            <div class="checkbox-grid">
-              ${state.adminCatalog.map((cap) => `
-                <label><input type="checkbox" name="cap" value="${esc(cap.id)}" ${plan.capabilities.includes(cap.id) ? 'checked' : ''} /> ${esc(cap.name)} <span class="muted small">${esc(cap.id)}</span></label>
-              `).join('')}
+    ${state.adminPlans.map((plan) => {
+      const hours = Number(plan.durationHours) || 24;
+      const durationText = plan.durationLabel || formatDurationHours(hours);
+      return `
+        <div class="card">
+          <form data-plan-form="${esc(plan.id)}">
+            <div class="form-row" style="margin-bottom:10px">
+              <div class="field" style="flex:1;min-width:180px"><label>套餐名称</label><input type="text" name="name" value="${esc(plan.name)}" required /></div>
+              <div class="field" style="flex:2;min-width:240px"><label>描述</label><input type="text" name="description" value="${esc(plan.description || '')}" /></div>
+              <div class="field"><label>客户端上限</label><input type="number" name="maxClients" min="0" value="${esc(plan.limits?.maxClients ?? 0)}" /></div>
+              <div class="field"><label>并发任务</label><input type="number" name="maxConcurrentJobs" min="0" value="${esc(plan.limits?.maxConcurrentJobs ?? 0)}" /></div>
+              <div class="field"><label>时长（小时，24 = 1 天）</label><input type="number" name="durationHours" min="1" max="87600" step="1" value="${esc(hours)}" required /></div>
+              <div class="field"><label>价格（元）</label><input class="price-input" type="number" name="price" min="0" step="0.01" value="${((Number(plan.priceCents) || 0) / 100).toFixed(2)}" required /></div>
+              <label style="display:flex;align-items:center;gap:6px;font-size:13px;margin-bottom:9px"><input type="checkbox" name="enabled" ${plan.enabled !== false ? 'checked' : ''} /> 启用</label>
+              <button class="btn primary" type="submit">保存</button>
+              <button class="btn small danger" type="button" data-action="delete-plan" data-delete-plan="${esc(plan.id)}">删除</button>
             </div>
-          </div>
-          <div>
-            <div class="muted small" style="margin-bottom:6px">订阅时长与价格（人民币元）</div>
-            <div class="form-row">
-              ${plan.durations.map((dur) => `
-                <div class="field">
-                  <label>${esc(dur.label)}（${dur.days} 天）</label>
-                  <input class="price-input" type="number" step="0.01" min="0" name="price_${esc(dur.id)}" value="${(dur.priceCents / 100).toFixed(2)}" />
-                </div>
-              `).join('')}
+            <div class="muted small" style="margin-bottom:12px">当前时长：${esc(durationText)}</div>
+            <div>
+              <div class="muted small" style="margin-bottom:6px">包含能力</div>
+              <div class="checkbox-grid">
+                ${state.adminCatalog.map((cap) => `
+                  <label><input type="checkbox" name="cap" value="${esc(cap.id)}" ${plan.capabilities.includes(cap.id) ? 'checked' : ''} /> ${esc(cap.name)} <span class="muted small">${esc(cap.id)}</span></label>
+                `).join('')}
+              </div>
             </div>
-          </div>
-        </form>
-      </div>
-    `).join('')}
+          </form>
+        </div>
+      `;
+    }).join('')}
   `;
 }
 
@@ -1117,8 +1131,7 @@ function renderAdminCodes() {
     <div class="card">
       <h3>生成兑换码</h3>
       <form id="create-code-form" class="form-row">
-        <div class="field"><label>套餐</label><select name="planId">${state.plans.map((p) => `<option value="${esc(p.id)}">${esc(p.name)}</option>`).join('')}</select></div>
-        <div class="field"><label>时长</label><select name="durationId">${state.durations.map((d) => `<option value="${esc(d.id)}">${esc(d.label)}（${d.days} 天）</option>`).join('')}</select></div>
+        <div class="field"><label>套餐</label><select name="planId">${state.plans.map((p) => `<option value="${esc(p.id)}">${esc(p.name)}（${esc(p.durationLabel || formatDurationHours(p.durationHours))}）</option>`).join('')}</select></div>
         <div class="field"><label>最多使用次数</label><input type="number" name="maxUses" min="1" value="1" /></div>
         <div class="field"><label>有效期天数（留空永不过期）</label><input type="number" name="expiresInDays" min="1" placeholder="例如 30" /></div>
         <div class="field"><label>备注</label><input type="text" name="note" placeholder="可选" /></div>
@@ -1139,7 +1152,7 @@ function renderAdminCodes() {
             <tr>
               <td class="mono">${esc(code.codePrefix)}…</td>
               <td>${esc(code.planId)}</td>
-              <td>${esc(code.durationLabel)}（${code.days} 天）</td>
+              <td>${esc(itemDurationText(code))}</td>
               <td>${code.usedCount} / ${code.maxUses}</td>
               <td>${esc(code.expiresAt ? fmtDate(code.expiresAt) : '永不过期')}</td>
               <td>${esc(fmtDate(code.createdAt))}</td>
@@ -1678,7 +1691,7 @@ function openModal({ title, fields, submitText = '确定', danger = false, onSub
     if (f.type === 'textarea') {
       return `<div class="field"><label>${esc(f.label)}</label><textarea name="${esc(f.name)}" rows="${f.rows || 4}">${esc(f.value ?? '')}</textarea></div>`;
     }
-    return `<div class="field"><label>${esc(f.label)}</label><input type="${esc(f.type || 'text')}" name="${esc(f.name)}" value="${esc(f.value ?? '')}" ${f.required ? 'required' : ''} ${f.min !== undefined ? `min="${f.min}"` : ''} ${f.max !== undefined ? `max="${f.max}"` : ''} placeholder="${esc(f.placeholder || '')}" /></div>`;
+    return `<div class="field"><label>${esc(f.label)}</label><input type="${esc(f.type || 'text')}" name="${esc(f.name)}" value="${esc(f.value ?? '')}" ${f.required ? 'required' : ''} ${f.min !== undefined ? `min="${f.min}"` : ''} ${f.max !== undefined ? `max="${f.max}"` : ''} ${f.step !== undefined ? `step="${f.step}"` : ''} placeholder="${esc(f.placeholder || '')}" /></div>`;
   }).join('');
   mask.innerHTML = `
     <div class="modal">
@@ -1751,7 +1764,7 @@ $('#app').addEventListener('click', async (event) => {
   if (buyBtn) {
     buyBtn.disabled = true;
     try {
-      const data = await api('orders', { method: 'POST', body: { planId: buyBtn.dataset.buyPlan, durationId: buyBtn.dataset.buyDuration } });
+      const data = await api('orders', { method: 'POST', body: { planId: buyBtn.dataset.buyPlan } });
       const order = data.order;
       if (order?.status === 'paid') {
         toast(data.message || '订单已支付，订阅已开通');
@@ -1910,6 +1923,56 @@ $('#app').addEventListener('click', async (event) => {
     } catch (error) {
       toast(error.message, 'error');
       if (btn) btn.disabled = false;
+    }
+    return;
+  }
+  if (action === 'create-plan') {
+    openModal({
+      title: '新增套餐',
+      fields: [
+        { name: 'name', label: '套餐名称', type: 'text', value: '', required: true },
+        { name: 'description', label: '描述', type: 'text', value: '' },
+        { name: 'durationHours', label: '时长（小时，24 = 1 天）', type: 'number', value: '24', min: 1, max: 87600, step: 1, required: true },
+        { name: 'price', label: '价格（元）', type: 'number', value: '0.00', min: 0, step: '0.01', required: true },
+        { name: 'maxClients', label: '客户端上限', type: 'number', value: '1', min: 0, step: 1 },
+        { name: 'maxConcurrentJobs', label: '并发任务', type: 'number', value: '1', min: 0, step: 1 },
+      ],
+      submitText: '创建',
+      onSubmit: async (values) => {
+        await api('admin/plans', {
+          method: 'POST',
+          body: {
+            name: values.name,
+            description: values.description || '',
+            durationHours: Number(values.durationHours),
+            priceCents: Math.round(Number(values.price) * 100),
+            limits: {
+              maxClients: Number(values.maxClients) || 0,
+              maxConcurrentJobs: Number(values.maxConcurrentJobs) || 0,
+            },
+          },
+        });
+        toast('套餐已创建，可在下方卡片中调整包含能力');
+        await refreshAdminData('admin-plans');
+        await loadBase();
+        render();
+      },
+    });
+    return;
+  }
+  if (action === 'delete-plan') {
+    const deleteBtn = event.target.closest('[data-action="delete-plan"]');
+    const plan = state.adminPlans.find((item) => item.id === deleteBtn?.dataset.deletePlan);
+    if (!plan) return;
+    if (!window.confirm(`确定删除套餐「${plan.name}」吗？已产生的订单和开通记录不会删除。`)) return;
+    try {
+      await api(`admin/plans/${encodeURIComponent(plan.id)}`, { method: 'DELETE' });
+      toast('套餐已删除');
+      await refreshAdminData('admin-plans');
+      await loadBase();
+      render();
+    } catch (error) {
+      toast(error.message, 'error');
     }
     return;
   }
@@ -2089,12 +2152,12 @@ $('#app').addEventListener('click', async (event) => {
       title: `开通/延期：${user.username}`,
       fields: [
         { name: 'planId', label: '套餐', type: 'select', options: state.plans.map((p) => ({ value: p.id, label: p.name })), value: state.plans[0]?.id },
-        { name: 'days', label: '增加天数', type: 'number', value: 30, min: 1, max: 3650, required: true },
+        { name: 'hours', label: '增加时长（小时，24 = 1 天）', type: 'number', value: 24, min: 1, max: 87600, required: true },
         { name: 'note', label: '备注', type: 'text', value: '' },
       ],
       submitText: '确认开通',
       onSubmit: async (values) => {
-        await api(`admin/users/${encodeURIComponent(user.id)}/grant`, { method: 'POST', body: { planId: values.planId, days: Number(values.days), note: values.note } });
+        await api(`admin/users/${encodeURIComponent(user.id)}/grant`, { method: 'POST', body: { planId: values.planId, hours: Number(values.hours), note: values.note } });
         toast('已更新订阅');
         await refreshAdminData('admin-users');
         render();
@@ -2230,8 +2293,6 @@ $('#app').addEventListener('submit', async (event) => {
     event.preventDefault();
     const planId = form.dataset.planForm;
     const fd = new FormData(form);
-    const existing = state.adminPlans.find((p) => p.id === planId);
-    if (!existing) return;
     const patch = {
       name: fd.get('name'),
       description: fd.get('description'),
@@ -2241,10 +2302,8 @@ $('#app').addEventListener('submit', async (event) => {
         maxClients: Number(fd.get('maxClients')),
         maxConcurrentJobs: Number(fd.get('maxConcurrentJobs')),
       },
-      durations: existing.durations.map((dur) => ({
-        id: dur.id,
-        priceCents: Math.round(Number(fd.get(`price_${dur.id}`)) * 100),
-      })),
+      durationHours: Number(fd.get('durationHours')),
+      priceCents: Math.round(Number(fd.get('price')) * 100),
     };
     try {
       await api(`admin/plans/${encodeURIComponent(planId)}`, { method: 'PUT', body: patch });
@@ -2265,7 +2324,6 @@ $('#app').addEventListener('submit', async (event) => {
         method: 'POST',
         body: {
           planId: fd.get('planId'),
-          durationId: fd.get('durationId'),
           maxUses: Number(fd.get('maxUses') || 1),
           expiresInDays: fd.get('expiresInDays') ? Number(fd.get('expiresInDays')) : undefined,
           note: fd.get('note') || '',
