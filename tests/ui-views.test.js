@@ -110,6 +110,20 @@ test('账号中心提供独立的我的客户端页面，不跳转核心 Ops Hub
   assert.ok(!/proxyCoreHttp\(req, res, url, '\/ops'/.test(server));
 });
 
+test('账号中心我的客户端页面只展示在线与使用记录，文件和远程命令仅保留接口', () => {
+  const accounts = fs.readFileSync(path.join(ROOT, 'modules', 'accounts', 'frontend', 'app.js'), 'utf8');
+  assert.match(accounts, /使用记录/);
+  assert.match(accounts, /\$\{renderClientJobs\(\)\}/);
+  assert.doesNotMatch(accounts, /远程命令|renderClientTerminal|renderClientFiles|client-exec-form|client-files-form|data-client-section|data-file-preview|上传到当前目录/);
+  const server = fs.readFileSync(path.join(ROOT, 'modules', 'accounts', 'backend', 'server.js'), 'utf8');
+  assert.match(server, /\(latency\|jobs\|exec\|upgrade\|shell-session\)/);
+  assert.ok(server.includes('files\\/upload'));
+  const hub = fs.readFileSync(path.join(ROOT, 'src', 'hub', 'server.js'), 'utf8');
+  assert.ok(hub.includes("'/api/clients/:id/exec'"));
+  assert.ok(hub.includes("'/api/clients/:id/files'"));
+  assert.ok(hub.includes("'/api/clients/:id/files/upload'"));
+});
+
 test('账号中心支持微信打赏码收款弹窗与 wechat_payment 回调', () => {
   const accounts = fs.readFileSync(path.join(ROOT, 'modules', 'accounts', 'frontend', 'app.js'), 'utf8');
   assert.match(accounts, /openRewardModal/);

@@ -39,16 +39,7 @@ const state = {
   selectedClientId: '',
   selectedClient: null,
   clientRefreshing: false,
-  clientSection: 'terminal',
-  clientJob: null,
-  clientOutput: '',
-  clientOutputOffset: 0,
   clientJobs: [],
-  clientFilesPath: '',
-  clientFiles: [],
-  clientFilesLoading: false,
-  clientFilesError: '',
-  clientFilePreview: null,
 };
 
 let codeTimer = null;
@@ -57,7 +48,6 @@ let wechatModal = null;
 let rewardModal = null;
 let rewardPollTimer = null;
 let rewardChecking = false;
-let clientPollTimer = null;
 let clientRefreshTimer = null;
 
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -553,58 +543,7 @@ function isJobActive(job) {
   return Boolean(job && ['queued', 'running', 'disconnected', 'exiting'].includes(job.status));
 }
 
-function clientJobStatusText(job) {
-  if (!job) return '尚未执行命令';
-  const parts = [`任务 ${job.id}`, `状态 ${job.status || '-'}`];
-  if (job.exitCode !== undefined && job.exitCode !== null) parts.push(`退出码 ${job.exitCode}`);
-  if (job.error) parts.push(job.error);
-  return parts.join(' · ');
-}
-
-function fmtBytes(value) {
-  const n = Number(value);
-  if (!Number.isFinite(n) || n < 0) return '-';
-  if (n < 1024) return `${n} B`;
-  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
-  if (n < 1024 * 1024 * 1024) return `${(n / 1024 / 1024).toFixed(1)} MB`;
-  return `${(n / 1024 / 1024 / 1024).toFixed(2)} GB`;
-}
-
-function isWindowsClient(client) {
-  return /windows/i.test(String(client?.os || ''));
-}
-
-function defaultClientPath(client) {
-  return isWindowsClient(client) ? 'C:\\' : '/';
-}
-
-function parentRemotePath(value) {
-  const raw = String(value || '');
-  if (!raw || raw === '/' || /^[A-Za-z]:\\?$/.test(raw)) return raw || '/';
-  const win = raw.includes('\\');
-  const trimmed = raw.replace(/[\\/]+$/, '');
-  const idx = Math.max(trimmed.lastIndexOf('\\'), trimmed.lastIndexOf('/'));
-  if (idx < 0) return win ? '' : '/';
-  const parent = trimmed.slice(0, idx);
-  if (win && /^[A-Za-z]:$/.test(parent)) return `${parent}\\`;
-  return parent || (win ? '' : '/');
-}
-
-function joinRemotePath(dir, name) {
-  const base = String(dir || '');
-  const sep = base.includes('\\') ? '\\' : '/';
-  return `${base.replace(/[\\/]+$/, '')}${sep}${name}`;
-}
-
-function stopClientJobPoll() {
-  if (clientPollTimer) {
-    clearTimeout(clientPollTimer);
-    clientPollTimer = null;
-  }
-}
-
 function stopClientTimers() {
-  stopClientJobPoll();
   if (clientRefreshTimer) {
     clearTimeout(clientRefreshTimer);
     clientRefreshTimer = null;
@@ -700,279 +639,17 @@ async function selectClient(id) {
   stopClientTimers();
   state.selectedClientId = id;
   state.selectedClient = state.clients.find((client) => client.id === id) || null;
-  state.clientJob = null;
-  state.clientOutput = '';
-  state.clientOutputOffset = 0;
   state.clientJobs = [];
-  state.clientFiles = [];
-  state.clientFilesPath = '';
-  state.clientFilesError = '';
-  state.clientFilePreview = null;
   render();
   await refreshSelectedClient({ loadJobs: true });
-  if (state.clientSection === 'files' && state.selectedClient) {
-    state.clientFilesPath = defaultClientPath(state.selectedClient);
-    await loadClientFiles(state.clientFilesPath);
-  }
   if (state.activeTab === 'clients') render();
-}
-
-async function loadClientFiles(targetPath) {
-  const client = state.selectedClient;
-  if (!client) return;
-  const path = String(targetPath || state.clientFilesPath || defaultClientPath(client));
-  state.clientFilesLoading = true;
-  state.clientFilesError = '';
-  try {
-    const data = await api(`console/clients/${encodeURIComponent(client.id)}/files?path=${encodeURIComponent(path)}`);
-    if (state.selectedClientId !== client.id) return;
-    state.clientFilesPath = data.path || path;
-    state.clientFiles = data.entries || [];
-  } catch (error) {
-    state.clientFilesError = error.message || '加载目录失败';
-    toast(state.clientFilesError, 'error');
-  } finally {
-    state.clientFilesLoading = false;
-  }
-}
-
-async function previewClientFile(path) {
-  const client = state.selectedClient;
-  if (!client) return;
-  state.clientFilePreview = { path, loading: true };
-  render();
-  try {
-    const data = await api(`console/clients/${encodeURIComponent(client.id)}/files/read?path=${encodeURIComponent(path)}&maxBytes=131072`);
-    if (state.selectedClientId !== client.id) return;
-    state.clientFilePreview = {
-      path: data.path || path,
-      content: data.content || '',
-      size: data.size,
-      encoding: data.encoding || 'auto',
-      truncated: data.eof === false,
-    };
-  } catch (error) {
-    state.clientFilePreview = { path, error: error.message };
-  }
-  if (state.activeTab === 'clients') render();
-}
-
-async function deleteClientFile(entry) {
-  const client = state.selectedClient;
-  if (!client) return;
-  const tip = entry.dir ? `确定删除目录及其中所有文件吗？\n${entry.path}` : `确定删除文件吗？\n${entry.path}`;
-  if (!window.confirm(tip)) return;
-  try {
-    const query = `path=${encodeURIComponent(entry.path)}&recursive=${entry.dir ? '1' : '0'}`;
-    await api(`console/clients/${encodeURIComponent(client.id)}/files?${query}`, { method: 'DELETE' });
-    toast('已删除');
-    if (state.clientFilePreview?.path === entry.path) state.clientFilePreview = null;
-    await loadClientFiles(state.clientFilesPath);
-    render();
-  } catch (error) {
-    toast(error.message, 'error');
-  }
-}
-
-async function uploadClientFile() {
-  const client = state.selectedClient;
-  if (!client) return;
-  const input = document.querySelector('#client-upload-input');
-  const file = input?.files?.[0];
-  if (!file) return toast('请先选择要上传的本地文件', 'warn');
-  const dir = state.clientFilesPath || defaultClientPath(client);
-  const target = joinRemotePath(dir, file.name);
-  if (!window.confirm(`上传到客户端：\n${target}`)) return;
-  try {
-    await api(`console/clients/${encodeURIComponent(client.id)}/files/upload?path=${encodeURIComponent(target)}&overwrite=1`, {
-      method: 'POST',
-      body: file,
-      rawBody: true,
-    });
-    toast(`已上传 ${file.name}`);
-    await loadClientFiles(dir);
-    render();
-  } catch (error) {
-    toast(error.message, 'error');
-  }
-}
-
-function updateClientTerminalDom() {
-  const pre = document.querySelector('#client-terminal-output');
-  if (pre) {
-    pre.textContent = state.clientOutput || '';
-    pre.scrollTop = pre.scrollHeight;
-  }
-  const status = document.querySelector('#client-terminal-status');
-  if (status) status.textContent = clientJobStatusText(state.clientJob);
-  const actions = document.querySelector('#client-job-actions');
-  if (actions) {
-    actions.innerHTML = isJobActive(state.clientJob)
-      ? '<button type="button" class="btn small danger" data-action="cancel-client-job">终止</button>'
-      : '';
-  }
-}
-
-function startClientJobPoll(jobId) {
-  stopClientJobPoll();
-  const poll = async () => {
-    if (!state.clientJob || state.clientJob.id !== jobId || state.activeTab !== 'clients') return;
-    if (state.selectedClientId !== state.selectedClient?.id) return;
-    try {
-      const data = await api(`console/jobs/${encodeURIComponent(jobId)}/output?offset=${state.clientOutputOffset}&maxBytes=65536`);
-      if (!state.clientJob || state.clientJob.id !== jobId) return;
-      if (data.text) {
-        state.clientOutput += data.text;
-        const next = Number(data.nextOffset);
-        if (Number.isFinite(next)) state.clientOutputOffset = next;
-      }
-      if (data.job) state.clientJob = { ...state.clientJob, ...data.job };
-      updateClientTerminalDom();
-      if (!isJobActive(state.clientJob)) {
-        stopClientJobPoll();
-        loadClientJobs().catch(() => {});
-        return;
-      }
-    } catch (error) {
-      const status = document.querySelector('#client-terminal-status');
-      if (status) status.textContent = `查询任务输出失败：${error.message}`;
-      stopClientJobPoll();
-      return;
-    }
-    clientPollTimer = setTimeout(poll, 600);
-  };
-  poll();
-}
-
-async function runClientCommand({ command, shell, cwd }) {
-  const client = state.selectedClient;
-  if (!client) return;
-  stopClientJobPoll();
-  state.clientOutput = '';
-  state.clientOutputOffset = 0;
-  state.clientJob = null;
-  try {
-    const body = { command };
-    if (shell) body.shell = shell;
-    if (cwd) body.cwd = cwd;
-    const data = await api(`console/clients/${encodeURIComponent(client.id)}/exec`, { method: 'POST', body });
-    state.clientJob = data.job || null;
-    await loadClientJobs();
-    if (state.activeTab === 'clients') render();
-    if (state.clientJob?.id) startClientJobPoll(state.clientJob.id);
-  } catch (error) {
-    toast(error.message, 'error');
-  }
-}
-
-function renderClientTerminal() {
-  const canExec = hasCapability('terminal.exec');
-  const job = state.clientJob;
-  return `
-    <div class="card client-section-card">
-      <h3>远程命令</h3>
-      ${!canExec ? '<div class="msg error" style="margin-bottom:10px">当前套餐未开通远程执行能力 (terminal.exec)。</div>' : ''}
-      <form id="client-exec-form">
-        <div class="form-row">
-          <div class="field">
-            <label>Shell</label>
-            <select name="shell" ${canExec ? '' : 'disabled'}>
-              <option value="">自动</option>
-              <option value="cmd">cmd</option>
-              <option value="powershell">powershell</option>
-              <option value="bash">bash</option>
-              <option value="sh">sh</option>
-            </select>
-          </div>
-          <div class="field" style="flex:1;min-width:180px">
-            <label>工作目录（可选）</label>
-            <input type="text" name="cwd" placeholder="例如 C:\\ 或 /root" ${canExec ? '' : 'disabled'} />
-          </div>
-        </div>
-        <div class="field">
-          <label>命令</label>
-          <div class="client-command-row">
-            <input type="text" name="command" id="client-command-input" placeholder="输入要在客户端执行的命令" autocomplete="off" ${canExec ? '' : 'disabled'} required />
-            <button class="btn primary" type="submit" ${canExec ? '' : 'disabled'}>执行</button>
-          </div>
-        </div>
-      </form>
-      <div class="client-job-bar">
-        <span id="client-terminal-status" class="muted small">${esc(clientJobStatusText(job))}</span>
-        <span id="client-job-actions">${isJobActive(job) ? '<button type="button" class="btn small danger" data-action="cancel-client-job">终止</button>' : ''}</span>
-      </div>
-      <pre id="client-terminal-output" class="token-box mono client-terminal-output">${esc(state.clientOutput)}</pre>
-    </div>
-  `;
-}
-
-function renderClientFiles(client) {
-  const dir = state.clientFilesPath || defaultClientPath(client);
-  const canRead = hasCapability('file.read');
-  const canWrite = hasCapability('file.write');
-  const canTransfer = hasCapability('file.transfer');
-  const entries = state.clientFiles || [];
-  const preview = state.clientFilePreview;
-  return `
-    <div class="card client-section-card">
-      <h3>文件</h3>
-      ${!canRead ? '<div class="msg error" style="margin-bottom:10px">当前套餐未开通文件读取能力 (file.read)。</div>' : ''}
-      <form id="client-files-form" class="form-row" style="margin-bottom:10px">
-        <div class="field" style="flex:1;min-width:220px"><label>目录</label><input type="text" name="path" value="${esc(dir)}" ${canRead ? '' : 'disabled'} /></div>
-        <button class="btn" type="submit" ${canRead ? '' : 'disabled'}>打开</button>
-        <button class="btn" type="button" data-file-parent ${canRead ? '' : 'disabled'}>上级</button>
-        <button class="btn" type="button" data-action="client-files-refresh" ${canRead ? '' : 'disabled'}>刷新</button>
-      </form>
-      <div class="actions-row" style="margin-bottom:10px;align-items:center">
-        <input type="file" id="client-upload-input" ${canTransfer ? '' : 'disabled'} />
-        <button type="button" class="btn small primary" data-action="client-upload" ${canTransfer ? '' : 'disabled'}>上传到当前目录</button>
-        ${!canTransfer ? '<span class="muted small">当前套餐未开通文件传输能力</span>' : ''}
-      </div>
-      ${state.clientFilesLoading ? '<div class="empty">正在加载目录...</div>' : entries.length ? `
-        <div class="table-wrap">
-          <table>
-            <thead><tr><th>名称</th><th>大小</th><th>修改时间</th><th>操作</th></tr></thead>
-            <tbody>
-              ${entries.map((entry) => `
-                <tr>
-                  <td>${entry.dir ? `<button type="button" class="link-btn" data-file-dir="${esc(entry.path)}">📁 ${esc(entry.name)}</button>` : `<span class="mono">${esc(entry.name)}</span>`}</td>
-                  <td>${entry.dir ? '-' : esc(fmtBytes(entry.size))}</td>
-                  <td>${esc(fmtDate(entry.modTime))}</td>
-                  <td>
-                    <div class="actions-row">
-                      ${!entry.dir ? `<button type="button" class="btn small" data-file-preview="${esc(entry.path)}">预览</button>` : ''}
-                      ${!entry.dir ? `<a class="btn small" href="${esc(`${API_BASE}console/clients/${encodeURIComponent(client.id)}/files/download?path=${encodeURIComponent(entry.path)}`)}" download>下载</a>` : ''}
-                      ${canWrite ? `<button type="button" class="btn small danger" data-file-delete="${esc(entry.path)}" data-file-dir-flag="${entry.dir ? '1' : '0'}">删除</button>` : ''}
-                    </div>
-                  </td>
-                </tr>
-              `).join('')}
-            </tbody>
-          </table>
-        </div>
-      ` : '<div class="empty">目录为空</div>'}
-      ${state.clientFilesError ? `<div class="msg error" style="margin-top:10px">${esc(state.clientFilesError)}</div>` : ''}
-      ${preview ? `
-        <div class="copy-box" style="margin-top:12px">
-          <div class="row">
-            <b class="mono">${esc(preview.path || '')}</b>
-            <button type="button" class="btn small" data-action="client-file-close-preview">关闭</button>
-          </div>
-          ${preview.loading ? '<div class="muted small">加载中...</div>' : preview.error ? `<div class="msg error">${esc(preview.error)}</div>` : `
-            <div class="muted small" style="margin-bottom:6px">${esc(fmtBytes(preview.size))} · 编码 ${esc(preview.encoding || 'auto')}${preview.truncated ? ' · 仅显示前 128 KB' : ''}</div>
-            <pre class="token-box mono client-preview">${esc(preview.content || '')}</pre>
-          `}
-        </div>
-      ` : ''}
-    </div>
-  `;
 }
 
 function renderClientJobs() {
   return `
     <div class="card client-section-card">
       <div class="client-section-head">
-        <h3 style="margin:0">任务记录</h3>
+        <h3 style="margin:0">使用记录</h3>
         <button type="button" class="btn small" data-action="client-jobs-refresh">刷新</button>
       </div>
       ${state.clientJobs.length ? `
@@ -992,7 +669,7 @@ function renderClientJobs() {
             </tbody>
           </table>
         </div>
-      ` : '<div class="empty">暂无任务记录</div>'}
+      ` : '<div class="empty">暂无使用记录</div>'}
     </div>
   `;
 }
@@ -1004,7 +681,6 @@ function renderClientDetail(client) {
   const online = client.status === 'online';
   const upgradeDisabled = !canManage || !outdated || !online;
   const upgradeLabel = outdated ? `升级到 v${latest}` : (latest ? '已是最新' : '升级');
-  const section = state.clientSection || 'terminal';
   const tags = Array.isArray(client.tags) && client.tags.length ? client.tags.join(', ') : '-';
   return `
     <div class="card client-detail-card">
@@ -1028,13 +704,8 @@ function renderClientDetail(client) {
         <div><span class="k">标签</span><span>${esc(tags)}</span></div>
         <div><span class="k">状态</span><span>${online ? '在线' : '离线'}</span></div>
       </div>
-      <div class="client-section-tabs">
-        <button type="button" class="btn small ${section === 'terminal' ? 'primary' : ''}" data-client-section="terminal">远程命令</button>
-        <button type="button" class="btn small ${section === 'files' ? 'primary' : ''}" data-client-section="files">文件</button>
-        <button type="button" class="btn small ${section === 'jobs' ? 'primary' : ''}" data-client-section="jobs">任务记录</button>
-      </div>
-      ${section === 'files' ? renderClientFiles(client) : section === 'jobs' ? renderClientJobs() : renderClientTerminal()}
     </div>
+    ${renderClientJobs()}
   `;
 }
 
@@ -1048,7 +719,7 @@ function renderClients() {
   }
   return `
     <div class="page-head">
-      <div><h2>我的客户端</h2><p>只显示当前账号名下的客户端；安装、查看与操作都在账号中心内完成。</p></div>
+      <div><h2>我的客户端</h2><p>只显示当前账号名下的客户端；查看在线状态与使用记录。</p></div>
       <button class="btn" data-action="refresh-clients" ${state.clientsLoading ? 'disabled' : ''}>${state.clientsLoading ? '加载中...' : '刷新'}</button>
     </div>
     ${state.clientsError ? `<div class="msg error">${esc(state.clientsError)}</div>` : ''}
@@ -2075,44 +1746,6 @@ $('#app').addEventListener('click', async (event) => {
     await selectClient(selectClientBtn.dataset.selectClient);
     return;
   }
-  const clientSectionBtn = event.target.closest('[data-client-section]');
-  if (clientSectionBtn) {
-    const section = clientSectionBtn.dataset.clientSection;
-    state.clientSection = section;
-    if (section === 'files' && state.selectedClient && !state.clientFilesPath) {
-      state.clientFilesPath = defaultClientPath(state.selectedClient);
-      await loadClientFiles(state.clientFilesPath);
-    } else if (section === 'jobs') {
-      await loadClientJobs();
-    }
-    if (state.activeTab === 'clients') render();
-    return;
-  }
-  const fileDirBtn = event.target.closest('[data-file-dir]');
-  if (fileDirBtn) {
-    state.clientFilePreview = null;
-    await loadClientFiles(fileDirBtn.dataset.fileDir);
-    if (state.activeTab === 'clients') render();
-    return;
-  }
-  const fileParentBtn = event.target.closest('[data-file-parent]');
-  if (fileParentBtn && state.selectedClient) {
-    const dir = state.clientFilesPath || defaultClientPath(state.selectedClient);
-    state.clientFilePreview = null;
-    await loadClientFiles(parentRemotePath(dir));
-    if (state.activeTab === 'clients') render();
-    return;
-  }
-  const filePreviewBtn = event.target.closest('[data-file-preview]');
-  if (filePreviewBtn) {
-    await previewClientFile(filePreviewBtn.dataset.filePreview);
-    return;
-  }
-  const fileDeleteBtn = event.target.closest('[data-file-delete]');
-  if (fileDeleteBtn) {
-    await deleteClientFile({ path: fileDeleteBtn.dataset.fileDelete, dir: fileDeleteBtn.dataset.fileDirFlag === '1' });
-    return;
-  }
   if (action === 'refresh-clients') {
     state.clientsLoading = true;
     render();
@@ -2153,34 +1786,9 @@ $('#app').addEventListener('click', async (event) => {
     }
     return;
   }
-  if (action === 'cancel-client-job') {
-    const job = state.clientJob;
-    if (!job) return;
-    try {
-      await api(`console/jobs/${encodeURIComponent(job.id)}/cancel`, { method: 'POST', body: {} });
-      toast('已请求终止任务');
-    } catch (error) {
-      toast(error.message, 'error');
-    }
-    return;
-  }
   if (action === 'client-jobs-refresh') {
     await loadClientJobs();
     if (state.activeTab === 'clients') render();
-    return;
-  }
-  if (action === 'client-files-refresh') {
-    await loadClientFiles(state.clientFilesPath);
-    if (state.activeTab === 'clients') render();
-    return;
-  }
-  if (action === 'client-upload') {
-    await uploadClientFile();
-    return;
-  }
-  if (action === 'client-file-close-preview') {
-    state.clientFilePreview = null;
-    render();
     return;
   }
   if (action === 'change-password') {
@@ -2216,11 +1824,7 @@ $('#app').addEventListener('click', async (event) => {
     state.clients = [];
     state.selectedClientId = '';
     state.selectedClient = null;
-    state.clientJob = null;
-    state.clientOutput = '';
     state.clientJobs = [];
-    state.clientFiles = [];
-    state.clientFilePreview = null;
     state.authError = '';
     state.authMode = 'login';
     await loadAuthConfig();
@@ -2503,30 +2107,6 @@ $('#app').addEventListener('click', async (event) => {
 // 全局表单提交委托
 $('#app').addEventListener('submit', async (event) => {
   const form = event.target;
-  if (form.id === 'client-exec-form') {
-    event.preventDefault();
-    if (!state.selectedClient) return;
-    const fd = new FormData(form);
-    const command = String(fd.get('command') || '').trim();
-    if (!command) return toast('请输入要执行的命令', 'warn');
-    await runClientCommand({
-      command,
-      shell: String(fd.get('shell') || ''),
-      cwd: String(fd.get('cwd') || '').trim(),
-    });
-    return;
-  }
-  if (form.id === 'client-files-form') {
-    event.preventDefault();
-    if (!state.selectedClient) return;
-    const fd = new FormData(form);
-    const targetPath = String(fd.get('path') || '').trim();
-    if (!targetPath) return toast('请输入目录路径', 'warn');
-    state.clientFilePreview = null;
-    await loadClientFiles(targetPath);
-    if (state.activeTab === 'clients') render();
-    return;
-  }
   if (form.id === 'login-form') {
     event.preventDefault();
     const fd = new FormData(form);
