@@ -250,6 +250,82 @@ test('accounts contract: signed enrollment binds ownerId, legacy install stays s
   await sleep(20);
 });
 
+test('accounts contract: legacy system client binds owner from signed package token', async (t) => {
+  const { hub, keys, base } = await startContractHub(t);
+  const port = hub.address.port;
+
+  // 历史客户端：用全局 legacy token 接入，ownerId 为空（系统名下）
+  const legacy = await connectAgent(port, { clientId: 'client-legacy', enrollmentToken: 'legacy-enroll' });
+  assert.equal(legacy.result.type, 'hello_ack');
+  assert.ok(legacy.result.agentToken);
+  assert.equal(hub.store.getAgent('client-legacy').ownerId, null);
+  legacy.ws.close();
+  await sleep(30);
+
+  // 安装账号专属包后，客户端带持久 agentToken + 包内签名 enrollmentToken 重连
+  const enroll = makeEnrollmentToken(keys, { ownerId: 'user-new', maxClients: 1, jti: 'enr-legacy-bind' });
+  const bound = await connectAgent(port, {
+    clientId: 'client-legacy',
+    enrollmentToken: enroll,
+    agentToken: legacy.result.agentToken,
+  });
+  assert.equal(bound.result.type, 'hello_ack', JSON.stringify(bound.result));
+  assert.equal(hub.store.getAgent('client-legacy').ownerId, 'user-new');
+  assert.equal(hub.store.isEnrollmentJtiUsed('enr-legacy-bind'), true);
+  t.after(() => bound.ws.close());
+  bound.ws.close();
+  await sleep(30);
+
+  // 后续只用持久 agentToken 重连，仍归属当前账号
+  const reconnected = await connectAgent(port, {
+    clientId: 'client-legacy',
+    enrollmentToken: 'legacy-enroll',
+    agentToken: legacy.result.agentToken,
+  });
+  assert.equal(reconnected.result.type, 'hello_ack');
+  assert.equal(hub.store.getAgent('client-legacy').ownerId, 'user-new');
+  t.after(() => reconnected.ws.close());
+
+  // 已绑定账号的客户端不会被其他账号的 enrollmentToken 顶替
+  const otherEnroll = makeEnrollmentToken(keys, { ownerId: 'user-other', maxClients: 5, jti: 'enr-steal' });
+  reconnected.ws.close();
+  await sleep(30);
+  const steal = await connectAgent(port, {
+    clientId: 'client-legacy',
+    enrollmentToken: otherEnroll,
+    agentToken: legacy.result.agentToken,
+  });
+  assert.equal(steal.result.type, 'hello_ack');
+  assert.equal(hub.store.getAgent('client-legacy').ownerId, 'user-new');
+  assert.equal(hub.store.isEnrollmentJtiUsed('enr-steal'), false);
+  t.after(() => steal.ws.close());
+
+  // 当前账号通过能力 token 能看到并访问该客户端
+  const token = makeCapabilityToken(keys, {
+    userId: 'user-new',
+    capabilities: { 'client.list': null, 'client.info': null },
+    limits: { maxClients: 1 },
+  });
+  const list = await (await fetch(`${base}/api/clients`, { headers: { Authorization: `Bearer ${token}` } })).json();
+  assert.equal(list.count, 1);
+  assert.equal(list.clients[0].id, 'client-legacy');
+
+  // 超过 maxClients 时绑定失败
+  const legacy2 = await connectAgent(port, { clientId: 'client-legacy-2', enrollmentToken: 'legacy-enroll' });
+  assert.equal(legacy2.result.type, 'hello_ack');
+  t.after(() => legacy2.ws.close());
+  const enroll2 = makeEnrollmentToken(keys, { ownerId: 'user-new', maxClients: 1, jti: 'enr-legacy-bind-2' });
+  const second = await connectAgent(port, {
+    clientId: 'client-legacy-2',
+    enrollmentToken: enroll2,
+    agentToken: legacy2.result.agentToken,
+  });
+  assert.equal(second.result.type, 'hello_error');
+  assert.match(second.result.message, /client limit/);
+  assert.equal(hub.store.getAgent('client-legacy-2').ownerId, null);
+  second.ws.close();
+});
+
 async function mcpRequest(base, token, method, params = {}) {
   const res = await fetch(`${base}/mcp`, {
     method: 'POST',

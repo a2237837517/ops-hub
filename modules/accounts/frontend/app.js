@@ -185,6 +185,30 @@ function roleLabel(role) {
   return role === 'admin' ? '管理员' : '普通用户';
 }
 
+function avatarInitial(user) {
+  const source = String(user?.displayName || user?.username || '?').trim() || '?';
+  return Array.from(source)[0].toUpperCase();
+}
+
+function avatarHue(user) {
+  const source = String(user?.username || user?.id || user?.displayName || '');
+  let hash = 0;
+  for (let i = 0; i < source.length; i += 1) hash = (hash * 33 + source.charCodeAt(i)) >>> 0;
+  return hash % 360;
+}
+
+function accountHandle(user) {
+  const username = String(user?.username || '').trim();
+  if (!username) return '';
+  return username.includes('@') ? username : `@${username}`;
+}
+
+function userAvatar(user, extraClass = '') {
+  const account = [user?.username, user?.email, user?.id].filter(Boolean).join(' · ');
+  const cls = extraClass ? ` ${esc(extraClass)}` : '';
+  return `<span class="user-avatar${cls}" style="--avatar-hue:${avatarHue(user)}" title="${esc(account ? `当前账号：${account}` : '')}" aria-hidden="true">${esc(avatarInitial(user))}</span>`;
+}
+
 async function loadAuthConfig() {
   try {
     const cfg = await api('auth/config');
@@ -1219,7 +1243,16 @@ function renderAdminUsers() {
         <tbody>
           ${state.adminUsers.map((user) => `
             <tr>
-              <td><b>${esc(user.username)}</b><div class="muted small">${esc(user.displayName || '')}</div><div class="muted small mono">${esc(user.id)}</div></td>
+              <td>
+                <div class="user-cell">
+                  ${userAvatar(user, 'sm')}
+                  <div>
+                    <b>${esc(user.username)}</b>
+                    <div class="muted small">${esc(user.displayName || '')}</div>
+                    <div class="muted small mono">${esc(user.id)}</div>
+                  </div>
+                </div>
+              </td>
               <td>${esc(user.email || '-')}</td>
               <td>${esc(roleLabel(user.role))}</td>
               <td>${user.status === 'active' ? '<span class="badge green">正常</span>' : '<span class="badge red">已禁用</span>'}</td>
@@ -1612,8 +1645,12 @@ function render() {
         </div>
       </div>
       <div class="header-right">
-        <div class="user-chip">
-          <span>${esc(state.user.displayName || state.user.username)}</span>
+        <div class="user-chip" title="当前登录账号">
+          ${userAvatar(state.user)}
+          <span class="user-chip-text">
+            <span class="user-name">${esc(state.user.displayName || state.user.username)}</span>
+            ${accountHandle(state.user) && accountHandle(state.user) !== (state.user.displayName || state.user.username) ? `<span class="user-handle">${esc(accountHandle(state.user))}</span>` : ''}
+          </span>
           <span class="role">${esc(roleLabel(state.user.role))}</span>
         </div>
         <button class="btn small" data-action="change-password">改密</button>

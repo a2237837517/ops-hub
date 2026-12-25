@@ -144,3 +144,16 @@ test('管理后台把收款设置拆成独立页面，不放在系统设置里',
   assert.doesNotMatch(settings, /微信打赏码收款|wxAppId|reward-qr-file/);
   assert.match(accounts, /if \(form\.id === 'payments-form'\)/);
 });
+
+test('账号中心顶栏和用户管理展示账号头像与用户名标识', () => {
+  const accounts = fs.readFileSync(path.join(ROOT, 'modules', 'accounts', 'frontend', 'app.js'), 'utf8');
+  const css = fs.readFileSync(path.join(ROOT, 'modules', 'accounts', 'frontend', 'styles.css'), 'utf8');
+  assert.match(accounts, /function userAvatar\(/);
+  assert.match(accounts, /function accountHandle\(/);
+  assert.match(accounts, /\$\{userAvatar\(state\.user\)\}/);
+  assert.match(accounts, /\$\{userAvatar\(user, 'sm'\)\}/);
+  assert.match(accounts, /user-chip-text/);
+  assert.match(accounts, /user-handle/);
+  assert.match(css, /\.user-avatar \{/);
+  assert.match(css, /\.user-chip-text \{/);
+});

@@ -232,7 +232,11 @@ export class AgentGateway extends EventEmitter {
       if (!claims.jti) return { error: 'invalid enrollment token' };
       if (this.store.isEnrollmentJtiUsed(claims.jti)) return { error: 'invalid enrollment token' };
       if (existingAgent) {
-        if (existingAgent.ownerId !== claims.ownerId) return { error: 'invalid enrollment token' };
+        // 旧版/系统名下客户端（ownerId 为空）首次安装账号专属包时允许绑定到当前账号；
+        // 已绑定其他账号的客户端不能被别的账号的 enrollment token 抢走。
+        if (existingAgent.ownerId != null && existingAgent.ownerId !== claims.ownerId) {
+          return { error: 'invalid enrollment token' };
+        }
       }
       if (claims.maxClients !== null) {
         const owned = this.store
@@ -283,6 +287,25 @@ export class AgentGateway extends EventEmitter {
         agent.tokenHash = hashToken(issuedToken);
         this.store.upsertAgent(agent);
         this.store.audit('agent.token.reissued', { clientId, remoteAddress: ws.remoteAddress, ownerId });
+      } else if (tokenOk && agent.ownerId == null && enrollmentToken && !legacyEnrollmentOk) {
+        // 已有 agentToken 的旧版系统客户端（例如历史上用全局 enrollmentToken 接入的机器）：
+        // 安装账号专属安装包后，用包内新的签名 enrollmentToken 把该客户端绑定到当前账号。
+        const result = checkSignedEnrollment(true, agent);
+        if (result.error === 'client limit reached') {
+          fail(result.error);
+          return;
+        }
+        if (result.claims) {
+          if (!this.store.useEnrollmentJti(result.claims.jti, result.claims.exp)) {
+            fail('invalid enrollment token');
+            return;
+          }
+          enrollmentClaims = result.claims;
+          ownerId = result.claims.ownerId;
+          agent.ownerId = ownerId;
+          this.store.upsertAgent(agent);
+          this.store.audit('agent.owner.bound', { clientId, ownerId, remoteAddress: ws.remoteAddress });
+        }
       }
     } else {
       if (legacyEnrollmentOk) {
