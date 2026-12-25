@@ -151,6 +151,21 @@ test('账号中心提供简明分步骤使用教程页面', () => {
   assert.match(css, /\.guide-step-num \{/);
 });
 
+test('订阅页套餐卡片展示每个套餐包含的能力', () => {
+  const accounts = fs.readFileSync(path.join(ROOT, 'modules', 'accounts', 'frontend', 'app.js'), 'utf8');
+  const start = accounts.indexOf('function renderSubscription()');
+  const end = accounts.indexOf('function renderOrders()', start);
+  assert.ok(start > 0 && end > start);
+  const subscription = accounts.slice(start, end);
+  assert.match(subscription, /plan\.capabilities/);
+  assert.match(subscription, /state\.catalog\.find/);
+  assert.match(subscription, /class="plan-caps"/);
+  assert.match(subscription, /class="plan-cap"/);
+  const css = fs.readFileSync(path.join(ROOT, 'modules', 'accounts', 'frontend', 'styles.css'), 'utf8');
+  assert.match(css, /\.plan-caps \{/);
+  assert.match(css, /\.plan-cap \{/);
+});
+
 test('套餐管理支持新增、修改、删除且每个套餐只配置一个小时时长', () => {
   const accounts = fs.readFileSync(path.join(ROOT, 'modules', 'accounts', 'frontend', 'app.js'), 'utf8');
   const start = accounts.indexOf('function renderAdminPlans()');

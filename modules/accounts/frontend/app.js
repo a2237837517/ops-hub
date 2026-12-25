@@ -880,6 +880,12 @@ function renderSubscription() {
             </div>
             <div class="desc">${esc(plan.description || '')}</div>
             <div class="muted small">客户端 ${plan.limits?.maxClients ?? '-'} 个 · 并发任务 ${plan.limits?.maxConcurrentJobs ?? '-'}</div>
+            <div class="plan-caps">
+              ${(plan.capabilities || []).map((capId) => {
+                const cap = state.catalog.find((item) => item.id === capId);
+                return `<span class="plan-cap" title="${esc(capId)}">${esc(cap?.name || capId)}</span>`;
+              }).join('')}
+            </div>
             <div class="duration-row">
               <span>${esc(plan.durationLabel || formatDurationHours(plan.durationHours))}</span>
               <span style="display:flex;align-items:center;gap:8px">

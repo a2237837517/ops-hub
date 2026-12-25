@@ -83,6 +83,8 @@ textarea { resize: vertical; width: 100%; font-family: ui-monospace, SFMono-Regu
 .plan-card { border: 1px solid var(--border); border-radius: 12px; background: var(--panel2); padding: 14px; display: flex; flex-direction: column; gap: 10px; }
 .plan-card h4 { margin: 0; font-size: 16px; }
 .plan-card .desc { color: var(--muted); font-size: 12px; min-height: 32px; }
+.plan-caps { display: flex; flex-wrap: wrap; gap: 6px; }
+.plan-cap { font-size: 11px; color: #b9e6ff; border: 1px solid rgba(63,182,255,.32); background: rgba(63,182,255,.08); border-radius: 6px; padding: 2px 7px; line-height: 1.5; }
 .duration-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 0; border-top: 1px dashed rgba(255,255,255,.07); font-size: 13px; }
 .duration-row .price { color: var(--yellow); font-weight: 700; }
 .form-row { display: flex; align-items: flex-end; gap: 10px; flex-wrap: wrap; }
