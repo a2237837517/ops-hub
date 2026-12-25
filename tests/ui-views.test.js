@@ -109,3 +109,20 @@ test('账号中心提供独立的我的客户端页面，不跳转核心 Ops Hub
   assert.ok(server.includes('/api/console'));
   assert.ok(!/proxyCoreHttp\(req, res, url, '\/ops'/.test(server));
 });
+
+test('账号中心支持微信打赏码收款弹窗与 wechat_payment 回调', () => {
+  const accounts = fs.readFileSync(path.join(ROOT, 'modules', 'accounts', 'frontend', 'app.js'), 'utf8');
+  assert.match(accounts, /openRewardModal/);
+  assert.match(accounts, /data-show-reward-order/);
+  assert.match(accounts, /微信打赏码收款/);
+  assert.match(accounts, /rewardQrFile/);
+  const server = fs.readFileSync(path.join(ROOT, 'modules', 'accounts', 'backend', 'server.js'), 'utf8');
+  const service = fs.readFileSync(path.join(ROOT, 'modules', 'accounts', 'backend', 'service.js'), 'utf8');
+  const reward = fs.readFileSync(path.join(ROOT, 'modules', 'accounts', 'backend', 'reward-pay.js'), 'utf8');
+  assert.ok(server.includes('payments\\/reward\\/notify'));
+  assert.ok(server.includes('payments\\/reward\\/qr'));
+  assert.ok(service.includes('handleRewardNotify'));
+  assert.ok(service.includes('nextRewardAmount'));
+  assert.ok(service.includes('x-helper-signature'));
+  assert.ok(reward.includes('verifyRewardCallbackSignature'));
+});

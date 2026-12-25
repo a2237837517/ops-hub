@@ -182,6 +182,13 @@ POST /api/orders
 - 预支付码过期/预支付中断或支付方式变更时，自动将旧待支付单置为 `cancelled`（备注原因并写 `order.auto_cancel` 审计）后创建新单；
 - 支付完成后再次购买同一套餐可正常创建新订单。
 
+### 6.3.1 微信打赏码收款设计
+
+- 管理员在「系统设置 → 微信打赏码收款」上传收款码图片（≤1MB data URL 存 `accounts.json` 的 `settings.rewardPay.qrImage`，公开取图走 `GET /api/payments/reward/qr`）并启用；
+- 启用后优先于微信官方支付：`createOrder` 以套餐原价 `baseAmountCents` 为基准，从 `minOffsetCents..maxOffsetCents` 随机挑选未与待支付/近 24 小时 reward 订单重复的分值，生成带独特小数尾数的 `amountCents`；同一用户重复点击相同套餐复用同一待支付订单及金额；
+- 前端弹窗展示收款码、应付精确金额、原价/随机尾数拆解和注意事项，并轮询 `/api/orders/:id`；到账后自动提示成功并刷新订阅，超时/失败提示核对金额和订单号；
+- `wechat_payment` 插件回调到 `POST /api/payments/reward/notify`：用 `X-Helper-Signature` 对**原始请求体**做 HMAC-SHA256 验签（密钥为 `rewardPay.callbackSecret`），`payment.test` 仅返回测试成功；`payment.received` 用 `amount_cents`/`amount` 精确匹配 `amountCents` 唯一的待支付 reward 订单，按 `id` 幂等开通，来源记录为 `reward`；未匹配返回 404 让插件重试/记失败。
+
 ### 6.4 微信支付实现
 
 `wechat-pay.js` 使用商户私钥对 `METHOD\nURL\ntimestamp\nnonce\nbody\n` 做 RSA-SHA256 签名生成 `Authorization: WECHATPAY2-SHA256-RSA2048 ...`：

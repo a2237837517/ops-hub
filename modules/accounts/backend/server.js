@@ -10,6 +10,7 @@ import { AccountsService } from './service.js';
 import { loadOrCreateKeys } from './security.js';
 import { sendMail, isEmailConfigured } from './mailer.js';
 import { isWechatPayConfigured } from './wechat-pay.js';
+import { isRewardPayConfigured, parseDataUrlImage } from './reward-pay.js';
 import { createUserAgentPackage, privateAgentPackageFile } from './agent-package.js';
 import { resolvePublicUrls } from './public-urls.js';
 
@@ -588,7 +589,10 @@ export function createAccountsServer({ config, logger = console }) {
     durations: DURATIONS,
     core: publicCorePayload(req),
     settings: { trialDays: Number(store.state.settings.trialDays), trialPlanId: store.state.settings.trialPlanId },
-    payment: { wechatPayConfigured: isWechatPayConfigured(store.state.settings.wechatPay) },
+    payment: {
+      wechatPayConfigured: isWechatPayConfigured(store.state.settings.wechatPay),
+      rewardPayConfigured: isRewardPayConfigured(store.state.settings.rewardPay),
+    },
   }));
 
   route('GET', /^\/api\/plans$/, async (req) => ({
@@ -598,7 +602,10 @@ export function createAccountsServer({ config, logger = console }) {
     durations: DURATIONS,
     core: publicCorePayload(req),
     settings: { trialDays: Number(store.state.settings.trialDays), trialPlanId: store.state.settings.trialPlanId },
-    payment: { wechatPayConfigured: isWechatPayConfigured(store.state.settings.wechatPay) },
+    payment: {
+      wechatPayConfigured: isWechatPayConfigured(store.state.settings.wechatPay),
+      rewardPayConfigured: isRewardPayConfigured(store.state.settings.rewardPay),
+    },
   }));
 
   route('GET', /^\/api\/auth\/config$/, async () => ({
@@ -862,6 +869,56 @@ export function createAccountsServer({ config, logger = console }) {
     return { success: true, ...result };
   });
 
+  route('GET', /^\/api\/payments\/reward\/config$/, async (req) => {
+    const cfg = store.state.settings.rewardPay || {};
+    const configured = isRewardPayConfigured(cfg);
+    const pub = publicUrls(req);
+    let qrUrl = '';
+    if (configured && pub.base) {
+      try {
+        qrUrl = new URL('api/payments/reward/qr', pub.base).toString();
+      } catch {
+        qrUrl = '';
+      }
+    }
+    return {
+      success: true,
+      enabled: configured,
+      configured,
+      qrUrl,
+      instruction: String(cfg.instruction || ''),
+      minOffsetCents: Number(cfg.minOffsetCents) || 1,
+      maxOffsetCents: Number(cfg.maxOffsetCents) || 99,
+    };
+  });
+
+  route('GET', /^\/api\/payments\/reward\/qr$/, async (req, res) => {
+    const cfg = store.state.settings.rewardPay || {};
+    if (!cfg.qrImage) return { status: 404, body: { success: false, message: '收款码未配置' } };
+    let image;
+    try {
+      image = parseDataUrlImage(cfg.qrImage);
+    } catch {
+      return { status: 404, body: { success: false, message: '收款码不可用' } };
+    }
+    res.statusCode = 200;
+    res.setHeader('Content-Type', image.mime);
+    res.setHeader('Content-Length', image.buffer.length);
+    res.setHeader('Cache-Control', 'no-store');
+    if (req.method === 'HEAD') {
+      res.end();
+      return { handled: true };
+    }
+    res.end(image.buffer);
+    return { handled: true };
+  });
+
+  route('POST', /^\/api\/payments\/reward\/notify$/, async (req, res) => {
+    const rawBody = await readRawBody(req, 1024 * 1024);
+    const result = service.handleRewardNotify({ headers: req.headers, rawBody });
+    return { ok: true, success: true, ...result };
+  });
+
   route('POST', /^\/api\/payments\/wechat\/notify$/, async (req, res) => {
     const raw = await readRawBody(req, 1024 * 1024);
     try {
@@ -1036,7 +1093,7 @@ export function createAccountsServer({ config, logger = console }) {
   route('PUT', /^\/api\/admin\/settings$/, async (req, res) => {
     const auth = requireAdmin(req, res);
     if (!auth) return { handled: true };
-    const body = await readJson(req);
+    const body = await readJson(req, 4 * 1024 * 1024);
     const settings = service.updateSettings(body, auth.user);
     return { success: true, settings };
   });

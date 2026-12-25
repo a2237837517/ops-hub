@@ -997,3 +997,209 @@ test('customer side hides upstream core domain, serves its own client console AP
   assert.equal(upgradeSeen.url, '/agent');
   assert.equal(upgradeSeen.host, `${upstreamHost}:${upstreamPort}`);
 });
+
+test('微信打赏码收款：上传收款码、随机小数尾数订单、wechat_payment 回调验签与幂等', async (t) => {
+  const { base } = await startApp(t);
+  const adminToken = await loginAdmin(base);
+  const user = await createAndLoginUser(base, adminToken, 'rewardbuyer');
+  const qr = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p9sAAAAASUVORK5CYII=';
+  const secret = 'helper-hmac-secret-123';
+
+  let plans = await call(base, '/api/plans');
+  assert.equal(plans.data.payment.rewardPayConfigured, false);
+  const catalog = await call(base, '/api/catalog');
+  assert.equal(catalog.data.payment.rewardPayConfigured, false);
+
+  const bad = await call(base, '/api/admin/settings', {
+    method: 'PUT',
+    token: adminToken,
+    body: { rewardPay: { enabled: true, callbackSecret: secret } },
+  });
+  assert.equal(bad.status, 400);
+
+  const saved = await call(base, '/api/admin/settings', {
+    method: 'PUT',
+    token: adminToken,
+    body: {
+      rewardPay: {
+        enabled: true,
+        qrImage: qr,
+        callbackSecret: secret,
+        instruction: '请按金额付款',
+        minOffsetCents: 1,
+        maxOffsetCents: 99,
+      },
+    },
+  });
+  assert.equal(saved.status, 200, JSON.stringify(saved.data));
+  assert.equal(saved.data.settings.rewardPayConfigured, true);
+  assert.equal(saved.data.settings.rewardPay.hasQrImage, true);
+  assert.equal('qrImage' in saved.data.settings.rewardPay, false);
+  assert.equal(saved.data.settings.rewardPay.callbackSecret, secret);
+
+  const cfg = await call(base, '/api/payments/reward/config');
+  assert.equal(cfg.status, 200);
+  assert.equal(cfg.data.enabled, true);
+  assert.match(cfg.data.qrUrl, /\/api\/payments\/reward\/qr$/);
+  const qrRes = await fetch(`${base}/api/payments/reward/qr`);
+  assert.equal(qrRes.status, 200);
+  assert.equal(qrRes.headers.get('content-type'), 'image/png');
+  assert.ok((await qrRes.arrayBuffer()).byteLength > 10);
+
+  plans = await call(base, '/api/plans');
+  assert.equal(plans.data.payment.rewardPayConfigured, true);
+  const authCfg = await call(base, '/api/auth/config');
+  assert.equal(authCfg.data.rewardPayConfigured, true);
+
+  const body = { planId: 'pro', durationId: '7d' };
+  const first = await call(base, '/api/orders', { method: 'POST', token: user.token, body });
+  assert.equal(first.status, 200);
+  const order = first.data.order;
+  assert.equal(order.paymentMethod, 'reward');
+  assert.equal(order.status, 'pending');
+  assert.equal(order.baseAmountCents, 2500);
+  assert.ok(order.amountCents > 2500 && order.amountCents <= 2599);
+  assert.notEqual(order.amountCents % 100, 0);
+
+  const repeat = await call(base, '/api/orders', { method: 'POST', token: user.token, body });
+  assert.equal(repeat.data.reused, true);
+  assert.equal(repeat.data.order.id, order.id);
+  assert.equal(repeat.data.order.amountCents, order.amountCents);
+
+  const user2 = await createAndLoginUser(base, adminToken, 'rewardbuyer2');
+  const second = await call(base, '/api/orders', { method: 'POST', token: user2.token, body });
+  assert.equal(second.status, 200);
+  assert.notEqual(second.data.order.id, order.id);
+  assert.notEqual(second.data.order.amountCents, order.amountCents);
+
+  const sign = (raw) => `sha256=${crypto.createHmac('sha256', Buffer.from(secret, 'utf8')).update(raw).digest('hex')}`;
+  const payloadObj = (overrides = {}) => ({
+    event: 'payment.received',
+    id: 'trans_id_1',
+    time: '2026-11-07 18:22:55',
+    timestamp: 1794046975.123,
+    amount: (order.amountCents / 100).toFixed(2),
+    amount_cents: order.amountCents,
+    remark: '收款成功，已存入零钱。点击可查看详情',
+    title: `个人收款码到账¥${(order.amountCents / 100).toFixed(2)}`,
+    summary: '今日第1笔收款',
+    today_count: 1,
+    today_total: (order.amountCents / 100).toFixed(2),
+    source: '微信支付',
+    account: 'wxid_test',
+    message_id: 'msg_1',
+    ...overrides,
+  });
+
+  // payment.test 只做连通性测试，不开通订单
+  const testRaw = JSON.stringify(payloadObj({ event: 'payment.test', id: 'test-1794046975' }));
+  let res = await call(base, '/api/payments/reward/notify', {
+    method: 'POST',
+    body: testRaw,
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Helper-Event': 'payment.test',
+      'X-Helper-Signature': sign(testRaw),
+    },
+  });
+  assert.equal(res.status, 200);
+  assert.equal(res.data.test, true);
+  let check = await call(base, `/api/orders/${order.id}`, { token: user.token });
+  assert.equal(check.data.order.status, 'pending');
+
+  const raw = JSON.stringify(payloadObj());
+  res = await call(base, '/api/payments/reward/notify', {
+    method: 'POST',
+    body: raw,
+    headers: { 'Content-Type': 'application/json', 'X-Helper-Event': 'payment.received' },
+  });
+  assert.equal(res.status, 401);
+  assert.equal(res.data.code, 'INVALID_CALLBACK_SIGNATURE');
+  res = await call(base, '/api/payments/reward/notify', {
+    method: 'POST',
+    body: raw,
+    headers: { 'Content-Type': 'application/json', 'X-Helper-Event': 'payment.received', 'X-Helper-Signature': 'sha256=deadbeef' },
+  });
+  assert.equal(res.status, 401);
+
+  const wrongRaw = JSON.stringify(payloadObj({ id: 'trans_wrong', amount: '0.01', amount_cents: 1 }));
+  res = await call(base, '/api/payments/reward/notify', {
+    method: 'POST',
+    body: wrongRaw,
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Helper-Event': 'payment.received',
+      'X-Helper-Signature': sign(wrongRaw),
+    },
+  });
+  assert.equal(res.status, 404);
+  assert.equal(res.data.code, 'REWARD_ORDER_NOT_FOUND');
+
+  const meBefore = await call(base, '/api/me', { token: user.token });
+  res = await call(base, '/api/payments/reward/notify', {
+    method: 'POST',
+    body: raw,
+    headers: {
+      'Content-Type': 'application/json',
+      'User-Agent': 'helper-wechat-payment/1.0',
+      'X-Helper-Event': 'payment.received',
+      'X-Helper-Signature': sign(raw),
+    },
+  });
+  assert.equal(res.status, 200, JSON.stringify(res.data));
+  assert.equal(res.data.ok, true);
+  assert.equal(res.data.paid, true);
+  assert.equal(res.data.alreadyPaid, false);
+  assert.equal(res.data.order.id, order.id);
+  assert.equal(res.data.order.status, 'paid');
+  assert.equal(res.data.order.paymentMethod, 'reward');
+  assert.equal(res.data.order.transactionId, 'trans_id_1');
+  assert.equal(res.data.order.paidAt, new Date(1794046975.123 * 1000).toISOString());
+  assert.match(res.data.order.note, /微信打赏码收款/);
+
+  const meAfter = await call(base, '/api/me', { token: user.token });
+  assert.equal(meAfter.data.entitlement.kind, 'paid');
+  assert.equal(meAfter.data.entitlement.planId, 'pro');
+  assert.ok(Date.parse(meAfter.data.entitlement.expiresAt) >= Date.parse(meBefore.data.entitlement.expiresAt));
+  const records = await call(base, '/api/subscription-records', { token: user.token });
+  assert.ok(records.data.records.some((record) => record.source === 'reward' && record.orderId === order.id && record.sourceLabel === '微信打赏码'));
+
+  // 同一 id 重复回调幂等，不重复延长订阅
+  res = await call(base, '/api/payments/reward/notify', {
+    method: 'POST',
+    body: raw,
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Helper-Event': 'payment.received',
+      'X-Helper-Signature': sign(raw),
+    },
+  });
+  assert.equal(res.status, 200);
+  assert.equal(res.data.alreadyPaid, true);
+  const meAfterDup = await call(base, '/api/me', { token: user.token });
+  assert.equal(meAfterDup.data.entitlement.expiresAt, meAfter.data.entitlement.expiresAt);
+
+  // 另一个用户订单仅靠 amount 字符串（不带 amount_cents）也能精确匹配
+  const secondRaw = JSON.stringify({
+    event: 'payment.received',
+    id: 'trans_id_2',
+    time: '2026-11-07 18:23:00',
+    timestamp: 1794046980,
+    amount: (second.data.order.amountCents / 100).toFixed(2),
+    remark: '',
+    title: '收款到账',
+    message_id: 'msg_2',
+  });
+  res = await call(base, '/api/payments/reward/notify', {
+    method: 'POST',
+    body: secondRaw,
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Helper-Event': 'payment.received',
+      'X-Helper-Signature': sign(secondRaw),
+    },
+  });
+  assert.equal(res.status, 200, JSON.stringify(res.data));
+  assert.equal(res.data.order.id, second.data.order.id);
+  assert.equal(res.data.order.status, 'paid');
+});

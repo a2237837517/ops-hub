@@ -23,7 +23,7 @@ const state = {
   createdUser: null,
   generatedCode: null,
   authError: '',
-  authConfig: { registrationEnabled: false, emailConfigured: false, wechatPayConfigured: false },
+  authConfig: { registrationEnabled: false, emailConfigured: false, wechatPayConfigured: false, rewardPayConfigured: false },
   authMode: 'login',
   codeCooldownUntil: 0,
   mcpKeys: [],
@@ -54,6 +54,9 @@ const state = {
 let codeTimer = null;
 let wechatPollTimer = null;
 let wechatModal = null;
+let rewardModal = null;
+let rewardPollTimer = null;
+let rewardChecking = false;
 let clientPollTimer = null;
 let clientRefreshTimer = null;
 
@@ -163,6 +166,16 @@ function orderStatusBadge(status) {
   return `<span class="badge ${cls}">${esc(label)}</span>`;
 }
 
+function paymentMethodLabel(method) {
+  const map = {
+    reward: '微信打赏码',
+    wechat: '微信支付',
+    manual: '线下/管理员开通',
+    free: '免费',
+  };
+  return map[method] || '线下/管理员开通';
+}
+
 function catalogName(id) {
   const all = [...state.catalog, ...state.adminCatalog];
   return all.find((item) => item.id === id)?.name || id;
@@ -179,6 +192,7 @@ async function loadAuthConfig() {
       registrationEnabled: Boolean(cfg.registrationEnabled),
       emailConfigured: Boolean(cfg.emailConfigured),
       wechatPayConfigured: Boolean(cfg.wechatPayConfigured),
+      rewardPayConfigured: Boolean(cfg.rewardPayConfigured),
       trialDays: Number(cfg.trialDays) || 0,
     };
   } catch {
@@ -193,7 +207,10 @@ async function loadBase() {
   state.plans = plans.plans || [];
   state.settings = plans.settings || null;
   state.core = plans.core || catalog.core || null;
-  if (plans.payment) state.authConfig.wechatPayConfigured = Boolean(plans.payment.wechatPayConfigured);
+  if (plans.payment) {
+    state.authConfig.wechatPayConfigured = Boolean(plans.payment.wechatPayConfigured);
+    state.authConfig.rewardPayConfigured = Boolean(plans.payment.rewardPayConfigured);
+  }
 }
 
 async function refreshMcpKeys() {
@@ -1073,8 +1090,8 @@ function renderSubscription() {
 
     <div class="card">
       <h3>套餐与订阅</h3>
-      <p class="card-sub">${state.authConfig.wechatPayConfigured ? '已接入微信支付：选择套餐后弹出支付二维码，扫码支付成功后自动开通/顺延。' : (state.user?.role === 'admin' ? '当前未配置微信支付：下单后进入「订单管理」点「标记已支付」即可开通；在「系统设置 → 微信支付」填好商户参数后会自动启用扫码支付。' : '当前未配置微信支付：创建订单后请联系管理员确认收款并开通；也可以使用兑换码立即开通。')}</p>
-      ${(!state.authConfig.wechatPayConfigured && state.user?.role === 'admin') ? '<div class="actions-row" style="margin-bottom:12px"><button class="btn small" data-tab="admin-settings">去配置微信支付</button></div>' : ''}
+      <p class="card-sub">${state.authConfig.rewardPayConfigured ? '已启用微信打赏码收款：选择套餐后会弹窗显示专属付款金额（带随机小数尾数，用于自动匹配订单）和收款码，请按弹窗金额付款，到账后自动开通/顺延。' : (state.authConfig.wechatPayConfigured ? '已接入微信官方支付：选择套餐后弹出支付二维码，扫码支付成功后自动开通/顺延。' : (state.user?.role === 'admin' ? '当前未配置收款方式：下单后进入「订单管理」点「标记已支付」即可开通；在「系统设置 → 微信打赏码收款」上传收款码后会自动启用。' : '当前未配置在线收款：创建订单后请联系管理员确认收款并开通；也可以使用兑换码立即开通。'))}</p>
+      ${(!state.authConfig.rewardPayConfigured && !state.authConfig.wechatPayConfigured && state.user?.role === 'admin') ? '<div class="actions-row" style="margin-bottom:12px"><button class="btn small" data-tab="admin-settings">去配置收款方式</button></div>' : ''}
       <div class="form-row" style="margin-bottom:12px">
         <div class="field" style="flex:1;min-width:240px">
           <label>兑换码</label>
@@ -1110,10 +1127,11 @@ function renderSubscription() {
 }
 
 function renderOrders() {
+  const rewardReady = Boolean(state.authConfig.rewardPayConfigured);
   const wechatReady = Boolean(state.authConfig.wechatPayConfigured);
   return `
     <div class="page-head">
-      <div><h2>我的订单</h2><p>${wechatReady ? '微信支付订单可打开支付码继续支付，支付成功后自动开通/顺延。' : '当前未配置微信支付：下单后请联系平台管理员确认收款，管理员在「订单管理」标记已支付后自动开通。'}</p></div>
+      <div><h2>我的订单</h2><p>${rewardReady ? '微信打赏码订单请点「打开付款码」，按弹窗中的精确金额（含随机小数尾数）付款；到账后自动匹配订单并开通/顺延。' : (wechatReady ? '微信支付订单可打开支付码继续支付，支付成功后自动开通/顺延。' : '当前未配置在线收款：下单后请联系平台管理员确认收款，管理员在「订单管理」标记已支付后自动开通。')}</p></div>
       <button class="btn" data-action="reload">刷新</button>
     </div>
     <div class="card table-wrap">
@@ -1127,7 +1145,7 @@ function renderOrders() {
                 <td>${esc(order.planName || order.planId)}</td>
                 <td>${esc(order.durationLabel)}（${order.days} 天）</td>
                 <td>${esc(fmtMoney(order.amountCents))}</td>
-                <td>${order.paymentMethod === 'wechat' ? '微信支付' : '线下/管理员开通'}</td>
+                <td>${esc(paymentMethodLabel(order.paymentMethod))}</td>
                 <td>
                   ${orderStatusBadge(order.status)}
                   ${order.transactionId ? `<div class="muted small mono">${esc(order.transactionId)}</div>` : ''}
@@ -1135,9 +1153,10 @@ function renderOrders() {
                 </td>
                 <td>${esc(fmtDate(order.createdAt))}</td>
                 <td>
+                  ${order.status === 'pending' && order.paymentMethod === 'reward' ? `<button class="btn small primary" data-show-reward-order="${esc(order.id)}">打开付款码</button>` : ''}
                   ${order.status === 'pending' && order.wechatCodeUrl ? `<button class="btn small primary" data-show-wechat-order="${esc(order.id)}">打开支付码</button>` : ''}
                   ${order.status === 'pending' && order.paymentMethod === 'wechat' && !order.wechatCodeUrl ? `<button class="btn small" data-sync-order="${esc(order.id)}">刷新状态</button>` : ''}
-                  ${order.status === 'pending' && order.paymentMethod !== 'wechat' && !order.wechatCodeUrl ? '<span class="muted small">等待管理员确认收款</span>' : ''}
+                  ${order.status === 'pending' && order.paymentMethod === 'manual' && !order.wechatCodeUrl ? '<span class="muted small">等待管理员确认收款</span>' : ''}
                   ${order.status === 'failed' ? '<span class="muted small">下单失败</span>' : ''}
                 </td>
               </tr>
@@ -1239,7 +1258,7 @@ function renderAdminOrders() {
                 <td>${esc(order.planName || order.planId)}</td>
                 <td>${esc(order.durationLabel)}（${order.days} 天）</td>
                 <td>${esc(fmtMoney(order.amountCents))}</td>
-                <td>${order.paymentMethod === 'wechat' ? '微信支付' : '线下'}</td>
+                <td>${esc(paymentMethodLabel(order.paymentMethod))}</td>
                 <td>
                   ${orderStatusBadge(order.status)}
                   ${order.transactionId ? `<div class="muted small mono">${esc(order.transactionId)}</div>` : ''}
@@ -1376,12 +1395,16 @@ function renderAdminSettings() {
   const s = state.adminSettings || {};
   const reg = s.registration || {};
   const email = s.email || {};
+  const rp = s.rewardPay || {};
   const wx = s.wechatPay || {};
   const mg = s.mcpGateway || {};
   const mgDays = mg.keyTtlSec ? Number((Number(mg.keyTtlSec) / 86400).toFixed(2)) : 0;
   const notifyDefault = 'https://accounts.example.com/accounts/api/payments/wechat/notify';
+  const rewardCallbackBase = `${API_BASE}payments/reward/notify`;
+  const rewardCallbackUrl = rewardCallbackBase;
+  const rewardQrPreview = `${API_BASE}payments/reward/qr?t=${Date.now()}`;
   return `
-    <div class="page-head"><div><h2>系统设置</h2><p>试用、注册邮件、微信支付和 MCP 网关配置；保存后立即生效。</p></div></div>
+    <div class="page-head"><div><h2>系统设置</h2><p>试用、注册邮件、微信收款码、微信支付和 MCP 网关配置；保存后立即生效。</p></div></div>
     <form id="settings-form">
       <div class="card">
         <h3>基础设置</h3>
@@ -1417,6 +1440,54 @@ function renderAdminSettings() {
           <label style="display:flex;align-items:center;gap:6px;font-size:13px"><input type="checkbox" name="emailSecure" ${email.secure !== false ? 'checked' : ''} /> 直连 SSL（如 465）</label>
           <label style="display:flex;align-items:center;gap:6px;font-size:13px"><input type="checkbox" name="emailRequireTls" ${email.requireTls ? 'checked' : ''} /> 明文端口强制 STARTTLS（如 587）</label>
           <button type="button" class="btn small" data-action="test-email">发送测试邮件</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>微信打赏码收款 <span class="badge ${s.rewardPayConfigured ? 'green' : 'yellow'}">${s.rewardPayConfigured ? '已启用' : (rp.hasQrImage ? '已上传收款码 / 未启用' : '未配置')}</span></h3>
+        <p class="card-sub">上传你的微信收款码。用户点击「订阅」时，系统会按套餐价格加上随机小数尾数生成专属应付金额，并在弹窗显示收款码；用户按该精确金额付款后，回调系统按金额自动匹配订单并开通/顺延。</p>
+        <div class="form-row" style="margin-bottom:12px">
+          <label style="display:flex;align-items:center;gap:6px;font-size:13px"><input type="checkbox" name="rewardEnabled" ${rp.enabled ? 'checked' : ''} /> 启用微信打赏码收款（优先于微信官方支付）</label>
+        </div>
+        ${rp.hasQrImage ? `
+          <div style="margin-bottom:12px">
+            <div class="muted small" style="margin-bottom:6px">当前收款码</div>
+            <img src="${esc(rewardQrPreview)}" alt="当前微信收款码" style="width:170px;height:170px;object-fit:contain;background:#fff;padding:6px;border-radius:8px;border:1px solid var(--border)" />
+          </div>
+        ` : ''}
+        <div class="field">
+          <label>上传微信收款码图片（PNG/JPG/WebP，不超过 1MB）${rp.hasQrImage ? '（不选则保持不变）' : ''}</label>
+          <input type="file" name="rewardQrFile" id="reward-qr-file" accept="image/png,image/jpeg,image/webp,image/gif" />
+        </div>
+        <div class="grid-2">
+          <div class="field">
+            <label>签名密钥（与 wechat_payment 插件「收款设置 → 签名密钥」保持一致）</label>
+            <div style="display:flex;gap:8px;align-items:center">
+              <input type="text" name="rewardCallbackSecret" id="reward-secret-input" value="${esc(rp.callbackSecret || '')}" placeholder="留空自动生成" autocomplete="off" style="flex:1" />
+              <button type="button" class="btn small" data-action="copy-reward-secret">复制</button>
+            </div>
+          </div>
+          <div class="field">
+            <label>金额随机尾数区间（分，1-99）</label>
+            <div style="display:flex;gap:8px">
+              <input type="number" name="rewardMinOffsetCents" min="1" max="99" value="${esc(rp.minOffsetCents ?? 1)}" />
+              <input type="number" name="rewardMaxOffsetCents" min="1" max="99" value="${esc(rp.maxOffsetCents ?? 99)}" />
+            </div>
+          </div>
+        </div>
+        <div class="field">
+          <label>付款弹窗提示文案</label>
+          <input type="text" name="rewardInstruction" value="${esc(rp.instruction || '请使用微信扫描下方收款码，并在微信付款页面手动输入下方金额。')}" />
+        </div>
+        <div class="field">
+          <label>回调地址（填到 wechat_payment 插件「收款设置 → 回调地址」）</label>
+          <div style="display:flex;gap:8px;align-items:center">
+            <input type="text" id="reward-callback-url" value="${esc(rewardCallbackUrl)}" readonly style="flex:1" />
+            <button type="button" class="btn small" data-copy="#reward-callback-url">复制</button>
+          </div>
+        </div>
+        <div class="muted small" style="line-height:1.7">
+          wechat_payment 插件会携带 <span class="mono">X-Helper-Event: payment.received</span> 和 <span class="mono">X-Helper-Signature: sha256=&lt;HMAC-SHA256(签名密钥, 原始请求体)&gt;</span>。本接口验签后读取 <span class="mono">amount_cents</span>（分，优先）或 <span class="mono">amount</span>（元），按精确金额匹配待支付订单，再用 <span class="mono">id</span> 做幂等；<span class="mono">payment.test</span> 只返回测试成功，不会开通订单。
         </div>
       </div>
 
@@ -1656,6 +1727,123 @@ async function syncWechatOrder(orderId, { admin = false } = {}) {
   }
 }
 
+function closeRewardModal() {
+  if (rewardPollTimer) {
+    clearInterval(rewardPollTimer);
+    rewardPollTimer = null;
+  }
+  if (rewardModal) {
+    rewardModal.remove();
+    rewardModal = null;
+  }
+}
+
+function updateRewardModalStatus(text, color = 'var(--muted)') {
+  const el = document.querySelector('#reward-pay-status');
+  if (el) {
+    el.textContent = text;
+    el.style.color = color;
+  }
+}
+
+async function checkRewardOrder(orderId) {
+  if (rewardChecking) return false;
+  rewardChecking = true;
+  try {
+    const data = await api(`orders/${encodeURIComponent(orderId)}`);
+    const order = data.order;
+    if (!order) return false;
+    if (order.status === 'paid') {
+      closeRewardModal();
+      toast('付款成功，订阅已开通/顺延');
+      await refreshMe();
+      await loadBase();
+      await refreshOrders();
+      if (state.activeTab === 'orders') await refreshSubscriptionRecords();
+      if (state.activeTab === 'clients') await loadClientsTab({ silent: true });
+      render();
+      return true;
+    }
+    if (order.status === 'cancelled' || order.status === 'failed') {
+      updateRewardModalStatus(`订单状态：${order.status}`, 'var(--red)');
+      return false;
+    }
+    return false;
+  } catch (error) {
+    updateRewardModalStatus(`查询订单状态失败：${error.message}`, 'var(--red)');
+    return false;
+  } finally {
+    rewardChecking = false;
+  }
+}
+
+async function openRewardModal(order) {
+  closeRewardModal();
+  closeWechatModal();
+  if (!order) return;
+  let cfg;
+  try {
+    cfg = await api('payments/reward/config');
+  } catch (error) {
+    toast(error.message, 'error');
+    return;
+  }
+  if (!cfg.enabled || !cfg.qrUrl) {
+    toast('微信打赏码收款未配置收款码', 'warn');
+    return;
+  }
+  const baseCents = Number(order.baseAmountCents ?? order.amountCents);
+  const offsetCents = Math.max(0, Number(order.amountCents) - baseCents);
+  const payableText = fmtMoney(order.amountCents);
+  const mask = document.createElement('div');
+  mask.className = 'modal-mask';
+  mask.innerHTML = `
+    <div class="modal" style="width:min(460px,100%)">
+      <h3>微信扫码付款</h3>
+      <div class="stat-line"><span class="k">订单</span><span class="mono">${esc(order.id)}</span></div>
+      <div class="stat-line"><span class="k">套餐</span><span>${esc(order.planName)} · ${esc(order.durationLabel)}</span></div>
+      ${offsetCents > 0 ? `
+        <div class="stat-line"><span class="k">订阅原价</span><span>${esc(fmtMoney(baseCents))}</span></div>
+        <div class="stat-line"><span class="k">随机匹配尾数</span><span>+${esc(fmtMoney(offsetCents))}</span></div>
+      ` : ''}
+      <div style="text-align:center;padding:12px 0 4px">
+        <div class="muted small">请在微信付款页面手动输入以下精确金额</div>
+        <div style="font-size:30px;font-weight:800;color:var(--yellow);letter-spacing:1px">${esc(payableText)}</div>
+      </div>
+      <div style="display:flex;justify-content:center;padding:10px;background:#fff;border-radius:10px;margin:8px 0">
+        <img src="${esc(cfg.qrUrl)}" alt="微信收款码" style="width:240px;height:240px;object-fit:contain;display:block" />
+      </div>
+      <div style="font-size:13px;color:var(--text);line-height:1.6;margin-bottom:6px">${esc(cfg.instruction || '请使用微信扫描上方收款码，并在微信付款页面手动输入下方金额。')}</div>
+      <div class="msg" style="margin-bottom:8px;line-height:1.7">
+        请使用微信扫一扫扫描上方收款码，<b>手动输入 ${esc(payableText)}</b> 付款。金额含随机小数尾数，用于自动匹配当前订阅。<br />
+        注意事项：① 请勿修改付款金额，必须精确到分；② 付款期间请保持本弹窗打开，到账后会自动开通/顺延；③ 如已付款但状态未更新，请点击「我已付款，刷新状态」或稍等几秒；④ 若长时间未开通，请联系管理员并提供订单号 <span class="mono">${esc(order.id)}</span>。
+      </div>
+      <div id="reward-pay-status" style="text-align:center;font-size:13px;color:var(--yellow);margin-bottom:8px">等待付款，到账后自动开通</div>
+      <div class="modal-actions">
+        <button type="button" class="btn" data-close-reward>关闭</button>
+        <button type="button" class="btn primary" data-sync-reward>我已付款，刷新状态</button>
+      </div>
+    </div>
+  `;
+  document.body.appendChild(mask);
+  rewardModal = mask;
+  mask.querySelector('[data-close-reward]').addEventListener('click', closeRewardModal);
+  mask.querySelector('[data-sync-reward]').addEventListener('click', async () => {
+    updateRewardModalStatus('正在查询付款状态...', 'var(--muted)');
+    const paid = await checkRewardOrder(order.id);
+    if (!paid && rewardModal) {
+      updateRewardModalStatus(`暂未收到 ${payableText} 的到账回调：请确认已按精确金额付款；如已付款仍未开通请联系管理员（订单 ${order.id}）`, 'var(--yellow)');
+    }
+  });
+  mask.addEventListener('click', (event) => {
+    if (event.target === mask) closeRewardModal();
+  });
+  rewardPollTimer = setInterval(() => {
+    if (!rewardModal) return;
+    checkRewardOrder(order.id);
+  }, 3000);
+}
+
 function openWechatModal(order) {
   closeWechatModal();
   if (!order?.wechatCodeUrl) {
@@ -1786,7 +1974,19 @@ $('#app').addEventListener('click', async (event) => {
     try {
       const data = await api('orders', { method: 'POST', body: { planId: buyBtn.dataset.buyPlan, durationId: buyBtn.dataset.buyDuration } });
       const order = data.order;
-      if (order?.wechatCodeUrl) {
+      if (order?.status === 'paid') {
+        toast(data.message || '订单已支付，订阅已开通');
+        await refreshMe();
+        await loadBase();
+        await refreshOrders();
+        if (state.activeTab === 'orders') await refreshSubscriptionRecords();
+        buyBtn.disabled = false;
+        render();
+      } else if (order?.paymentMethod === 'reward') {
+        await refreshOrders();
+        buyBtn.disabled = false;
+        await openRewardModal(order);
+      } else if (order?.wechatCodeUrl) {
         await refreshOrders();
         openWechatModal(order);
         buyBtn.disabled = false;
@@ -1803,6 +2003,22 @@ $('#app').addEventListener('click', async (event) => {
     return;
   }
   const action = event.target.closest('[data-action]')?.dataset.action;
+  if (action === 'copy-reward-secret') {
+    const input = document.querySelector('#reward-secret-input');
+    const text = input?.value || '';
+    if (!text) {
+      toast('尚未生成签名密钥，请先保存设置', 'warn');
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(text);
+      toast('签名密钥已复制');
+    } catch {
+      input?.select?.();
+      toast('复制失败，请手动复制输入框内容', 'warn');
+    }
+    return;
+  }
   const selectClientBtn = event.target.closest('[data-select-client]');
   if (selectClientBtn) {
     await selectClient(selectClientBtn.dataset.selectClient);
@@ -1937,6 +2153,7 @@ $('#app').addEventListener('click', async (event) => {
   if (action === 'logout') {
     try { await api('auth/logout', { method: 'POST' }); } catch { /* ignore */ }
     closeWechatModal();
+    closeRewardModal();
     stopClientTimers();
     state.user = null;
     state.entitlement = null;
@@ -2010,6 +2227,12 @@ $('#app').addEventListener('click', async (event) => {
     } catch (error) {
       toast(error.message, 'error');
     }
+    return;
+  }
+  const showRewardBtn = event.target.closest('[data-show-reward-order]');
+  if (showRewardBtn) {
+    const order = state.orders.find((item) => item.id === showRewardBtn.dataset.showRewardOrder);
+    if (order) await openRewardModal(order);
     return;
   }
   const showWechatBtn = event.target.closest('[data-show-wechat-order]');
@@ -2366,6 +2589,25 @@ $('#app').addEventListener('submit', async (event) => {
     event.preventDefault();
     const fd = new FormData(form);
     const checkbox = (name) => Boolean(form.querySelector(`[name="${name}"]`)?.checked);
+    let rewardQrImage = '';
+    const rewardFile = form.querySelector('#reward-qr-file')?.files?.[0];
+    if (rewardFile) {
+      if (rewardFile.size > 1024 * 1024) {
+        toast('收款码图片不能超过 1MB', 'error');
+        return;
+      }
+      try {
+        rewardQrImage = await new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result || ''));
+          reader.onerror = () => reject(new Error('读取收款码图片失败'));
+          reader.readAsDataURL(rewardFile);
+        });
+      } catch (error) {
+        toast(error.message, 'error');
+        return;
+      }
+    }
     const body = {
       trialDays: Number(fd.get('trialDays')),
       trialPlanId: fd.get('trialPlanId'),
@@ -2398,6 +2640,14 @@ $('#app').addEventListener('submit', async (event) => {
         platformPublicKey: fd.get('wxPlatformPublicKey') || '',
         notifyUrl: fd.get('wxNotifyUrl') || '',
         apiBase: fd.get('wxApiBase') || '',
+      },
+      rewardPay: {
+        enabled: checkbox('rewardEnabled'),
+        qrImage: rewardQrImage || undefined,
+        callbackSecret: fd.get('rewardCallbackSecret') || '',
+        instruction: fd.get('rewardInstruction') || '',
+        minOffsetCents: Number(fd.get('rewardMinOffsetCents') || 1),
+        maxOffsetCents: Number(fd.get('rewardMaxOffsetCents') || 99),
       },
       mcpGateway: {
         enabled: checkbox('mgEnabled'),

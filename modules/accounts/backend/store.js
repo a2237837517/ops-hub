@@ -83,6 +83,7 @@ export class AccountsStore {
     state.settings.registration = fillDefaults(state.settings.registration, this.config.registration);
     state.settings.email = fillDefaults(state.settings.email, this.config.email);
     state.settings.wechatPay = fillDefaults(state.settings.wechatPay, this.config.wechatPay);
+    state.settings.rewardPay = fillDefaults(state.settings.rewardPay, this.config.rewardPay);
     if (!Array.isArray(state.audit)) state.audit = [];
     state.meta = { ...(state.meta || {}), updatedAt: new Date().toISOString() };
   }

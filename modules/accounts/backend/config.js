@@ -58,6 +58,14 @@ const DEFAULTS = {
     notifyUrl: '',
     apiBase: 'https://api.mch.weixin.qq.com',
   },
+  rewardPay: {
+    enabled: false,
+    qrImage: '',
+    callbackSecret: '',
+    instruction: '请使用微信扫描下方收款码，并在微信付款页面手动输入下方金额。',
+    minOffsetCents: 1,
+    maxOffsetCents: 99,
+  },
   trial: {
     days: 7,
     planId: 'basic',

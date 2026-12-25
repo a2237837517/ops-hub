@@ -109,7 +109,7 @@ node index.js --config ../config.json
 
 - 用户：管理员创建/编辑/禁用/重置密码；登录支持用户名或邮箱；用户自助改密；邮箱验证码自助注册（默认关闭，可在系统设置开启并配置 SMTP）
 - 套餐：基础版/专业版能力与限额；1天/5天/7天/1个月/1年时长与价格可在线修改
-- 收费：管理员手动确认订单；兑换码；微信支付 Native 扫码（填入 AppID/商户号/APIv3Key/商户私钥/平台证书后自动启用，回调 `/accounts/api/payments/wechat/notify`）；重复点击订阅复用待支付订单
+- 收费：管理员手动确认订单；兑换码；微信打赏码收款（管理后台上传个人微信收款码；下单时按套餐金额生成带随机小数尾数的专属应付金额，弹窗展示收款码；`wechat_payment` 插件回调 `/accounts/api/payments/reward/notify` 按精确金额匹配订单，HMAC-SHA256 验签）；微信支付 Native 扫码（填入 AppID/商户号/APIv3Key/商户私钥/平台证书后自动启用，回调 `/accounts/api/payments/wechat/notify`）；重复点击订阅复用待支付订单
 - 订阅：付费自动开通/顺延；到期自动降级；管理员手动开通/延期；所有开通/变更来源（试用/管理员/订单/微信/兑换码/免费）统一写入订阅记录
 - 客户端：下载已写入绑定当前账号配置的专属安装包（Windows/Linux）；或使用一次性签名注册凭证，绑定 `ownerId`，受套餐 `maxClients` 限制；Agent WebSocket 走账号中心网关 `/accounts/agent`
 - 独立客户端页面：账号中心自带「我的客户端」页面（客户端列表/详情、升级、远程命令、文件、任务记录），普通用户只看到自己名下的客户端；**不跳转到核心 Ops Hub 面板**
@@ -121,7 +121,7 @@ node index.js --config ../config.json
 
 完整字段、请求/响应示例与错误码见 **[docs/api.md](docs/api.md)**；架构与流程设计见 **[docs/design.md](docs/design.md)**。
 
-公开：`GET /health`、`GET /api/public-key`、`GET /api/catalog`、`GET /api/plans`、`GET /api/auth/config`、`POST /api/auth/login`、`POST /api/auth/send-register-code`、`POST /api/auth/register`、`POST /api/payments/wechat/notify`、`GET /api/downloads/private/:token/:filename`
+公开：`GET /health`、`GET /api/public-key`、`GET /api/catalog`、`GET /api/plans`、`GET /api/auth/config`、`POST /api/auth/login`、`POST /api/auth/send-register-code`、`POST /api/auth/register`、`GET /api/payments/reward/config`、`GET /api/payments/reward/qr`、`POST /api/payments/reward/notify`、`POST /api/payments/wechat/notify`、`GET /api/downloads/private/:token/:filename`
 
 登录用户：`GET /api/me`、`POST /api/token`、`POST /api/agent-package`、`POST /api/enrollment-token`、`GET /api/subscription-records`、`GET/POST /api/orders`、`GET /api/orders/:id`、`POST /api/orders/:id/sync`、`POST /api/redeem`、`GET/POST /api/mcp-keys`、`POST /api/mcp-keys/:id/revoke`
 

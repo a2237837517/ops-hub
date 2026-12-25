@@ -8,6 +8,14 @@ import {
   verifyWechatNotify,
   decryptWechatResource,
 } from './wechat-pay.js';
+import {
+  isRewardPayConfigured,
+  parseDataUrlImage,
+  parseRewardCallbackAmount,
+  verifyRewardCallbackSignature,
+  REWARD_DEFAULT_INSTRUCTION,
+  formatCents,
+} from './reward-pay.js';
 import { CATALOG, CAPABILITY_IDS, DURATIONS } from './catalog.js';
 import {
   hashPassword,
@@ -23,6 +31,7 @@ import {
 
 const DAY = 24 * 60 * 60;
 const WECHAT_PREPAY_REUSE_MS = 110 * 60 * 1000;
+const REWARD_AMOUNT_HOLD_MS = 24 * 60 * 60 * 1000;
 const CATALOG_IDS = CATALOG.map((item) => item.id);
 
 function nowSec() {
@@ -44,6 +53,7 @@ function normalizeEmail(value) {
 const SUBSCRIPTION_SOURCE_LABELS = {
   order: '订单支付',
   wechat: '微信支付',
+  reward: '微信打赏码',
   redeem: '兑换码',
   admin: '管理员开通',
   free: '免费套餐',
@@ -266,6 +276,7 @@ export class AccountsService {
       durationLabel: order.durationLabel,
       days: order.days,
       amountCents: order.amountCents,
+      baseAmountCents: order.baseAmountCents ?? order.amountCents,
       currency: order.currency || 'CNY',
       status: order.status,
       createdAt: order.createdAt,
@@ -395,6 +406,7 @@ export class AccountsService {
       registrationEnabled: Boolean(this.state.settings.registration?.enabled),
       emailConfigured: isEmailConfigured(this.state.settings.email),
       wechatPayConfigured: isWechatPayConfigured(this.state.settings.wechatPay),
+      rewardPayConfigured: isRewardPayConfigured(this.state.settings.rewardPay),
       trialDays: Number(this.state.settings.trialDays) || 0,
     };
   }
@@ -951,11 +963,13 @@ export class AccountsService {
     if (!plan || plan.enabled === false) throw apiError(400, '套餐不存在或已停用');
     const duration = (plan.durations || []).find((item) => item.id === durationId);
     if (!duration) throw apiError(400, '订阅时长不存在');
-    const amountCents = Math.max(0, Math.round(Number(duration.priceCents) || 0));
+    const priceCents = Math.max(0, Math.round(Number(duration.priceCents) || 0));
     const wechatCfg = this.state.settings.wechatPay || {};
+    const rewardCfg = this.state.settings.rewardPay || {};
     const requested = String(options.paymentMethod || 'auto');
-    const useWechat = isWechatPayConfigured(wechatCfg) && requested !== 'manual' && amountCents > 0;
-    const targetMethod = useWechat ? 'wechat' : 'manual';
+    const useReward = isRewardPayConfigured(rewardCfg) && requested !== 'manual' && priceCents > 0;
+    const useWechat = !useReward && isWechatPayConfigured(wechatCfg) && requested !== 'manual' && priceCents > 0;
+    const targetMethod = useReward ? 'reward' : (useWechat ? 'wechat' : 'manual');
     const nowMs = Date.now();
 
     // 同一用户、同一套餐/时长/金额仅保留一个待支付订单：重复点击“订阅”复用已有订单，
@@ -966,7 +980,7 @@ export class AccountsService {
         item.status === 'pending' &&
         item.planId === plan.id &&
         item.durationId === duration.id &&
-        Number(item.amountCents) === amountCents
+        Number(item.baseAmountCents ?? item.amountCents) === priceCents
       )
       .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
     const cancelPending = (existing, reason, note) => {
@@ -981,7 +995,12 @@ export class AccountsService {
     let chosen = null;
     for (const existing of samePending) {
       const isWechatOrder = existing.paymentMethod === 'wechat' || Boolean(existing.wechatCodeUrl);
-      const methodMatches = targetMethod === 'manual' ? !isWechatOrder : isWechatOrder;
+      const isRewardOrder = existing.paymentMethod === 'reward';
+      const methodMatches = targetMethod === 'manual'
+        ? !isWechatOrder && !isRewardOrder
+        : targetMethod === 'reward'
+          ? isRewardOrder
+          : isWechatOrder;
       if (!methodMatches) {
         // 支付方式已变化（例如刚启用/停用微信支付）：关闭旧的待支付单，避免重复支付。
         cancelPending(existing, '支付方式变更，系统自动关闭', '支付方式变更，系统自动关闭并重新下单');
@@ -992,7 +1011,7 @@ export class AccountsService {
         cancelPending(existing, '重复待支付订单，系统自动关闭', '重复待支付订单，系统自动关闭');
         continue;
       }
-      if (targetMethod === 'manual') {
+      if (targetMethod === 'manual' || targetMethod === 'reward') {
         chosen = existing;
         continue;
       }
@@ -1017,6 +1036,7 @@ export class AccountsService {
     }
     if (chosen) return { order: chosen, reused: true };
 
+    const payableCents = useReward ? this.nextRewardAmount(priceCents, rewardCfg) : priceCents;
     const order = {
       id: randomId('ord'),
       userId: user.id,
@@ -1026,14 +1046,15 @@ export class AccountsService {
       durationId: duration.id,
       durationLabel: duration.label,
       days: Number(duration.days),
-      amountCents,
+      baseAmountCents: priceCents,
+      amountCents: payableCents,
       currency: 'CNY',
       status: 'pending',
       createdAt: nowIso(),
       paidAt: null,
       paidBy: null,
       cancelledAt: null,
-      paymentMethod: useWechat ? 'wechat' : 'manual',
+      paymentMethod: targetMethod,
       wechatCodeUrl: '',
       wechatPrepayAt: null,
       transactionId: null,
@@ -1042,7 +1063,15 @@ export class AccountsService {
     };
     this.state.orders[order.id] = order;
     this.store.save();
-    this.store.audit('order.create', { orderId: order.id, userId: user.id, planId, durationId, amountCents, paymentMethod: order.paymentMethod });
+    this.store.audit('order.create', {
+      orderId: order.id,
+      userId: user.id,
+      planId,
+      durationId,
+      amountCents: payableCents,
+      baseAmountCents: priceCents,
+      paymentMethod: order.paymentMethod,
+    });
     if (useWechat) {
       if (!this._wechatPrepayPromises) this._wechatPrepayPromises = new Map();
       const prepayPromise = (async () => {
@@ -1050,14 +1079,14 @@ export class AccountsService {
           const prepay = await createWechatNativeOrder(wechatCfg, {
             outTradeNo: order.id,
             description: `${plan.name} ${duration.label}`,
-            amountCents,
+            amountCents: payableCents,
           });
           order.wechatCodeUrl = prepay.codeUrl;
           order.wechatPrepayAt = nowIso();
           order.paymentMethod = 'wechat';
           order.paymentError = null;
           this.store.save();
-          this.store.audit('order.wechat.prepay', { orderId: order.id, userId: user.id, amountCents });
+          this.store.audit('order.wechat.prepay', { orderId: order.id, userId: user.id, amountCents: payableCents });
         } catch (error) {
           order.status = 'failed';
           order.paymentError = error.message;
@@ -1072,10 +1101,34 @@ export class AccountsService {
       } finally {
         this._wechatPrepayPromises.delete(order.id);
       }
-    } else if (amountCents === 0) {
+    } else if (priceCents === 0) {
       this._applyOrderPaid(order, { actorId: null, actorType: 'system', paymentMethod: 'free', note: '免费套餐自动开通' });
     }
     return { order: this.state.orders[order.id], reused: false };
+  }
+
+  nextRewardAmount(baseCents, cfg = {}) {
+    const price = Math.max(0, Math.round(Number(baseCents) || 0));
+    const min = Math.max(1, Math.min(99, Math.round(Number(cfg.minOffsetCents) || 1)));
+    const max = Math.max(min, Math.min(99, Math.round(Number(cfg.maxOffsetCents) || 99)));
+    const now = Date.now();
+    const taken = new Set();
+    for (const item of Object.values(this.state.orders || {})) {
+      if (item.paymentMethod !== 'reward') continue;
+      const createdMs = Date.parse(item.createdAt || '') || 0;
+      if (item.status === 'pending' || now - createdMs < REWARD_AMOUNT_HOLD_MS) {
+        taken.add(Number(item.amountCents));
+      }
+    }
+    const available = [];
+    for (let offset = min; offset <= max; offset += 1) {
+      const candidate = price + offset;
+      if (!taken.has(candidate)) available.push(candidate);
+    }
+    if (!available.length) {
+      throw apiError(409, '当前套餐待支付订单较多，请稍后再试', 'REWARD_AMOUNT_EXHAUSTED');
+    }
+    return available[crypto.randomInt(0, available.length)];
   }
 
   listOrdersForUser(user) {
@@ -1099,7 +1152,8 @@ export class AccountsService {
       throw apiError(400, `订单状态为 ${order.status}，无法标记已支付`);
     }
     const method = paymentMethod || order.paymentMethod || 'manual';
-    this.applyPlanGrant(order.userId, order.planId, order.days, method === 'wechat' ? 'wechat' : (method === 'free' ? 'free' : 'order'), {
+    const grantSource = method === 'wechat' ? 'wechat' : method === 'reward' ? 'reward' : (method === 'free' ? 'free' : 'order');
+    this.applyPlanGrant(order.userId, order.planId, order.days, grantSource, {
       orderId: order.id,
       actorId,
       actorType,
@@ -1221,6 +1275,125 @@ export class AccountsService {
       return { order: this.publicOrder(paid.order), paid: true, alreadyPaid: paid.alreadyPaid, tradeState: 'SUCCESS' };
     }
     return { order: this.publicOrder(order), paid: false, tradeState: result.trade_state || 'NOTPAY' };
+  }
+
+  handleRewardNotify({ headers = {}, rawBody = Buffer.alloc(0), body = null } = {}) {
+    const cfg = this.state.settings.rewardPay || {};
+    if (!isRewardPayConfigured(cfg)) {
+      throw apiError(503, '微信打赏码收款未配置', 'REWARD_NOT_CONFIGURED');
+    }
+    const raw = Buffer.isBuffer(rawBody) ? rawBody : Buffer.from(String(rawBody || ''), 'utf8');
+    verifyRewardCallbackSignature(cfg.callbackSecret, raw, headers['x-helper-signature']);
+    let payload = body;
+    if (!payload || typeof payload !== 'object') {
+      try {
+        payload = raw.length ? JSON.parse(raw.toString('utf8')) : {};
+      } catch {
+        throw apiError(400, '回调 JSON 非法');
+      }
+    }
+    const eventHeader = String(headers['x-helper-event'] || '').trim();
+    const eventName = String(eventHeader || payload.event || payload.type || '').trim();
+    if (eventName === 'payment.test') {
+      this.store.audit('order.reward.test', { transactionId: payload.id || null });
+      return { ignored: true, test: true, event: 'payment.test' };
+    }
+    if (eventName && eventName !== 'payment.received') {
+      this.store.audit('order.reward.ignored', { event: eventName, transactionId: payload.id || payload.message_id || null });
+      return { ignored: true, event: eventName };
+    }
+    const amountCents = parseRewardCallbackAmount(payload);
+    const transactionId = String(payload.id || payload.transactionId || payload.transaction_id || payload.message_id || '').trim().slice(0, 200) || null;
+    const orderId = String(payload.orderId || payload.order_id || payload.outTradeNo || payload.out_trade_no || '').trim();
+
+    if (transactionId) {
+      const duplicate = Object.values(this.state.orders).find((item) => item.paymentMethod === 'reward' && item.transactionId === transactionId);
+      if (duplicate?.status === 'paid') {
+        return { order: this.publicOrder(duplicate), paid: true, alreadyPaid: true, matchedBy: 'transactionId', amountCents, transactionId };
+      }
+    }
+
+    let order = null;
+    let matchedBy = '';
+    if (orderId) {
+      order = this.state.orders[orderId];
+      if (!order) throw apiError(404, '订单不存在', 'ORDER_NOT_FOUND');
+      if (order.paymentMethod !== 'reward') throw apiError(400, '该订单不是微信打赏码订单', 'ORDER_NOT_REWARD');
+      if (Number(order.amountCents) !== amountCents) {
+        throw apiError(400, `付款金额与订单金额不一致：应付 ${formatCents(order.amountCents)}，回调 ${formatCents(amountCents)}`, 'AMOUNT_MISMATCH');
+      }
+      matchedBy = 'orderId';
+    } else {
+      const pending = Object.values(this.state.orders)
+        .filter((item) => item.paymentMethod === 'reward' && item.status === 'pending' && Number(item.amountCents) === amountCents)
+        .sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)));
+      if (pending.length) {
+        order = pending[0];
+        matchedBy = 'amount';
+      }
+    }
+
+    if (!order) {
+      const paid = Object.values(this.state.orders)
+        .filter((item) => item.paymentMethod === 'reward' && item.status === 'paid' && Number(item.amountCents) === amountCents)
+        .sort((a, b) => String(b.paidAt || '').localeCompare(String(a.paidAt || '')))[0];
+      if (paid && transactionId && paid.transactionId === transactionId) {
+        return { order: this.publicOrder(paid), paid: true, alreadyPaid: true, matchedBy: 'amount', amountCents, transactionId };
+      }
+      this.store.audit('order.reward.unmatched', {
+        amountCents,
+        transactionId,
+        event: eventName || null,
+        title: payload.title ? String(payload.title).slice(0, 120) : '',
+        messageId: payload.message_id ? String(payload.message_id).slice(0, 120) : '',
+      });
+      throw apiError(404, `未找到金额 ${formatCents(amountCents)} 对应的待支付订单`, 'REWARD_ORDER_NOT_FOUND');
+    }
+    if (order.status === 'paid') {
+      if (transactionId && !order.transactionId) {
+        order.transactionId = transactionId;
+        this.store.save();
+      }
+      return { order: this.publicOrder(order), paid: true, alreadyPaid: true, matchedBy, amountCents, transactionId };
+    }
+    if (order.status !== 'pending') {
+      throw apiError(400, `订单状态为 ${order.status}，无法标记支付`, 'ORDER_NOT_PAYABLE');
+    }
+
+    let paidAt = null;
+    const ts = Number(payload.timestamp);
+    if (Number.isFinite(ts) && ts > 0) {
+      const date = new Date(ts > 1e12 ? ts : ts * 1000);
+      if (!Number.isNaN(date.getTime())) paidAt = date.toISOString();
+    } else if (payload.time) {
+      const text = String(payload.time).trim().replace(' ', 'T');
+      const date = new Date(/[zZ]|[+-]\d\d:?\d\d$/.test(text) ? text : `${text}+08:00`);
+      if (!Number.isNaN(date.getTime())) paidAt = date.toISOString();
+    }
+    const noteBits = ['微信打赏码收款', formatCents(amountCents)];
+    if (payload.title) noteBits.push(String(payload.title).slice(0, 80));
+    if (payload.remark) noteBits.push(String(payload.remark).slice(0, 80));
+    const result = this._applyOrderPaid(order, {
+      actorId: null,
+      actorType: 'reward',
+      paymentMethod: 'reward',
+      transactionId,
+      paidAt,
+      note: noteBits.join(' · '),
+    });
+    this.store.audit('order.reward.paid', {
+      orderId: order.id,
+      userId: order.userId,
+      amountCents,
+      baseAmountCents: order.baseAmountCents ?? order.amountCents,
+      transactionId,
+      matchedBy,
+      event: eventName || null,
+      source: payload.source || '',
+      account: payload.account || '',
+      messageId: payload.message_id || '',
+    });
+    return { order: this.publicOrder(result.order), paid: true, alreadyPaid: result.alreadyPaid, matchedBy, amountCents, transactionId };
   }
 
   adminGrant(userId, admin, { planId, days, note = '' }) {
@@ -1376,6 +1549,9 @@ export class AccountsService {
     wechatPay.apiV3Key = '';
     wechatPay.merchantPrivateKey = '';
     wechatPay.platformPublicKey = '';
+    const rewardPay = { ...(this.state.settings.rewardPay || {}) };
+    const hasRewardQr = Boolean(rewardPay.qrImage);
+    delete rewardPay.qrImage;
     return {
       trialDays: Number(this.state.settings.trialDays),
       trialPlanId: this.state.settings.trialPlanId,
@@ -1384,6 +1560,11 @@ export class AccountsService {
       enrollmentTtlSec: Number(this.state.settings.enrollmentTtlSec),
       registration: { ...(this.state.settings.registration || {}) },
       email: { ...email, hasPassword: hasEmailPassword },
+      rewardPay: {
+        ...rewardPay,
+        hasQrImage: hasRewardQr,
+        configured: isRewardPayConfigured(this.state.settings.rewardPay),
+      },
       wechatPay: {
         ...wechatPay,
         hasApiV3Key,
@@ -1392,6 +1573,7 @@ export class AccountsService {
       },
       mcpGateway: this.getMcpGatewaySettings(),
       emailConfigured: isEmailConfigured(this.state.settings.email),
+      rewardPayConfigured: isRewardPayConfigured(this.state.settings.rewardPay),
       wechatPayConfigured: isWechatPayConfigured(this.state.settings.wechatPay),
     };
   }
@@ -1529,6 +1711,44 @@ export class AccountsService {
         cur.platformPublicKey = String(p.platformPublicKey);
       }
       settings.wechatPay = cur;
+    }
+    if (patch.rewardPay !== undefined) {
+      if (!patch.rewardPay || typeof patch.rewardPay !== 'object') throw apiError(400, 'rewardPay 非法');
+      const p = patch.rewardPay;
+      const cur = { ...(settings.rewardPay || {}) };
+      if (p.enabled !== undefined) cur.enabled = Boolean(p.enabled);
+      if (p.qrImage !== undefined && String(p.qrImage).trim() !== '') {
+        const raw = String(p.qrImage).trim();
+        parseDataUrlImage(raw);
+        cur.qrImage = raw;
+      }
+      if (p.callbackSecret !== undefined) {
+        const secret = String(p.callbackSecret || '').trim();
+        if (secret) {
+          if (secret.length < 8 || secret.length > 200 || /\s/.test(secret)) {
+            throw apiError(400, '回调密钥至少 8 位且不能包含空白字符');
+          }
+          cur.callbackSecret = secret;
+        }
+      }
+      if (p.instruction !== undefined) {
+        cur.instruction = String(p.instruction || '').trim().slice(0, 300) || REWARD_DEFAULT_INSTRUCTION;
+      }
+      for (const key of ['minOffsetCents', 'maxOffsetCents']) {
+        if (p[key] === undefined) continue;
+        const value = Number(p[key]);
+        if (!Number.isInteger(value) || value < 1 || value > 99) throw apiError(400, `${key} 必须在 1-99 之间`);
+        cur[key] = value;
+      }
+      const minOffset = Math.max(1, Math.min(99, Number(cur.minOffsetCents) || 1));
+      const maxOffset = Math.max(1, Math.min(99, Number(cur.maxOffsetCents) || 99));
+      if (minOffset > maxOffset) throw apiError(400, '金额尾数最小分值不能大于最大分值');
+      cur.minOffsetCents = minOffset;
+      cur.maxOffsetCents = maxOffset;
+      if (!cur.callbackSecret) cur.callbackSecret = crypto.randomBytes(16).toString('hex');
+      if (!cur.instruction) cur.instruction = REWARD_DEFAULT_INSTRUCTION;
+      if (cur.enabled && !cur.qrImage) throw apiError(400, '启用微信打赏码收款前请先上传收款码图片');
+      settings.rewardPay = cur;
     }
     this.store.save();
     this.store.audit('admin.settings.update', { actorId: admin.id, keys: Object.keys(patch) });

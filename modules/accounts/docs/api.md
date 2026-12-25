@@ -746,6 +746,79 @@
 
 可用 `core.publicAgentUrl`、`core.publicDownloadsUrl` 单独覆盖。核心 API 基地址 `core.opsUiUrl` 仅服务端内部用于代理客户端控制台 API，不会出现在客户侧响应中。
 
+### 5.3.1 微信打赏码收款接口
+
+账号中心支持管理员上传个人微信收款码，用户订阅时生成带随机小数尾数的专属应付金额，并弹窗展示收款码；`wechat_payment` 插件到账回调按金额匹配订单。
+
+**公开配置 `GET /api/payments/reward/config`**
+
+```json
+{
+  "success": true,
+  "enabled": true,
+  "configured": true,
+  "qrUrl": "https://accounts.example.com/accounts/api/payments/reward/qr",
+  "instruction": "请使用微信扫描下方收款码，并在微信付款页面手动输入下方金额。",
+  "minOffsetCents": 1,
+  "maxOffsetCents": 99
+}
+```
+
+**收款码图片 `GET /api/payments/reward/qr`**：返回管理员上传的图片字节（`image/png` 等），未上传返回 404。
+
+**随机尾数订单**
+
+- 管理后台「系统设置 → 微信打赏码收款」上传收款码并启用后，`POST /api/orders` 创建订单的 `paymentMethod` 为 `reward`；
+- 订单 `baseAmountCents` 为套餐原价，`amountCents` 为实际应付金额（原价 + `minOffsetCents` ~ `maxOffsetCents` 的随机分尾数），并在当前待支付/近 24 小时订单中保持唯一；
+- 同一用户重复点击相同套餐/时长会复用同一个待支付订单及金额（`reused=true`）；
+- 订单列表页可点击「打开付款码」重新打开弹窗；页面轮询订单状态，到账后自动提示成功并刷新订阅。
+
+**到账回调 `POST /api/payments/reward/notify`**
+
+对接 `wechat_payment` 插件（管理台「收款设置」）：
+
+- 回调地址：`https://accounts.example.com/accounts/api/payments/reward/notify`
+- 签名密钥：管理后台「微信打赏码收款 → 签名密钥」与插件「签名密钥」保持一致
+- 请求头：
+  - `Content-Type: application/json`
+  - `X-Helper-Event: payment.received` / `payment.test`
+  - `X-Helper-Signature: sha256=<HMAC-SHA256(签名密钥, 原始请求体字节) 小写十六进制>`
+- 请求体示例：
+
+```json
+{
+  "event": "payment.received",
+  "id": "trans_id",
+  "time": "2026-11-07 18:22:55",
+  "timestamp": 1794046975,
+  "amount": "0.01",
+  "amount_cents": 1,
+  "remark": "收款成功，已存入零钱。点击可查看详情",
+  "title": "个人收款码到账¥0.01",
+  "summary": "今日第1笔收款，共计￥0.01",
+  "today_count": 1,
+  "today_total": "0.01",
+  "source": "微信支付",
+  "account": "wxid_...",
+  "message_id": "605666197804486885"
+}
+```
+
+- 验签使用收到的原始请求体字节；验签失败返回 `401`（`INVALID_CALLBACK_SIGNATURE`）；
+- 优先使用 `amount_cents`（分）匹配，缺失时兼容 `amount`（元字符串）；金额未匹配到待支付 `reward` 订单返回 `404`（`REWARD_ORDER_NOT_FOUND`），插件会重试 3 次后记为失败；
+- 匹配成功调用订单开通逻辑，记录订阅来源 `reward`（显示为「微信打赏码」），写入订单 `transactionId = id`、`paidAt` 和收款备注；
+- `id` 幂等：重复回调返回 `200 { paid: true, alreadyPaid: true }`，不会重复延长订阅；
+- `X-Helper-Event: payment.test` 验签后返回 `200 { ok: true, test: true }`，不开通订单；
+- 成功统一返回 2xx JSON（`{ ok: true, paid: true, order: {...} }`），插件读取响应但只判断状态码。
+
+**管理设置字段 `rewardPay`**
+
+- `enabled`：是否启用（启用时必须有 `qrImage`）
+- `qrImage`：`data:image/(png|jpeg|webp|gif);base64,...`，≤1MB；`GET/PUT /api/admin/settings` 返回 `hasQrImage` 而不回传图片内容
+- `callbackSecret`：签名密钥（≥8 位、无空白字符；留空自动生成），需填入 `wechat_payment` 插件「签名密钥」
+- `instruction`：付款弹窗说明文案
+- `minOffsetCents` / `maxOffsetCents`：金额随机尾数区间（1–99 分，默认 1–99）
+
 ## 6. 与核心的签名凭证契约
 
 账号中心使用 Ed25519 私钥签发 compact JWT（`header.alg = EdDSA`、`typ = JWT`），核心用 `accounts.publicKey` 验签并校验 `iss`、`aud`、`exp`。核心配置：
