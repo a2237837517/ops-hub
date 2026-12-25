@@ -1073,6 +1073,22 @@ export function createAccountsServer({ config, logger = console }) {
     return { success: true, user: service.publicUser(user) };
   });
 
+  route('POST', /^\/api\/admin\/users\/([^/]+)\/subscription\/adjust$/, async (req, res, match) => {
+    const auth = requireAdmin(req, res);
+    if (!auth) return { handled: true };
+    const body = await readJson(req);
+    const user = service.adminAdjustSubscription(decodeURIComponent(match[1]), auth.user, body);
+    return { success: true, user: service.publicUser(user) };
+  });
+
+  route('POST', /^\/api\/admin\/users\/([^/]+)\/subscription\/clear$/, async (req, res, match) => {
+    const auth = requireAdmin(req, res);
+    if (!auth) return { handled: true };
+    const body = await readJson(req);
+    const user = service.adminClearSubscription(decodeURIComponent(match[1]), auth.user, body);
+    return { success: true, user: service.publicUser(user) };
+  });
+
   route('GET', /^\/api\/admin\/orders$/, async (req, res, _match, url) => {
     const auth = requireAdmin(req, res);
     if (!auth) return { handled: true };
@@ -1099,6 +1115,17 @@ export function createAccountsServer({ config, logger = console }) {
     const body = await readJson(req);
     const order = service.cancelOrder(decodeURIComponent(match[1]), auth.user, body.note || '');
     return { success: true, order };
+  });
+
+  route('POST', /^\/api\/admin\/orders\/([^/]+)\/refund$/, async (req, res, match) => {
+    const auth = requireAdmin(req, res);
+    if (!auth) return { handled: true };
+    const body = await readJson(req);
+    const result = service.refundOrder(decodeURIComponent(match[1]), auth.user, {
+      note: body.note || '',
+      deductHours: body.deductHours !== false,
+    });
+    return { success: true, ...result };
   });
 
   route('POST', /^\/api\/admin\/orders\/([^/]+)\/sync$/, async (req, res, match) => {

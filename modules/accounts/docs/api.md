@@ -590,6 +590,8 @@
 | PATCH | `/api/admin/users/:id` | `{ displayName?, email?, role?, status? }` | `{ success, user }`；`status` 为 `active`/`disabled`；禁用会清空会话；不能取消/禁用自己 |
 | POST | `/api/admin/users/:id/reset-password` | `{ password? }` | `{ success, user, initialPassword }`；留空自动生成；会清空该用户会话；密码至少 8 位 |
 | POST | `/api/admin/users/:id/grant` | `{ planId, hours, note? }` | `{ success, user }`；管理员手动开通/延期，写来源 `admin` 的订阅记录与审计日志；`hours` 为 1–87600 的整数小时（24 = 1 天；旧参数 `days` 仍兼容） |
+| POST | `/api/admin/users/:id/subscription/adjust` | `{ mode: "paid"\|"trial", planId?, expiresAt, note? }` | `{ success, user }`；按 ISO 时间精确修改付费订阅或试用到期时间；`paid` 模式可同时指定/切换套餐；写 `adjust` 订阅记录与 `admin.subscription.adjust` 审计；管理员账号拒绝 |
+| POST | `/api/admin/users/:id/subscription/clear` | `{ note? }` | `{ success, user }`；清空付费订阅并同时把试用置为过期（立即无权益）；写 `adjust` 订阅记录与 `admin.subscription.clear` 审计；管理员账号拒绝 |
 
 ### 4.2 订单与订阅记录
 
@@ -598,6 +600,7 @@
 | GET | `/api/admin/orders` | `?status=&userId=` | `{ success, orders: [Order] }`，可按状态和用户过滤 |
 | POST | `/api/admin/orders/:id/pay` | `{ note? }` | `{ success, order, alreadyPaid }`；标记已支付并开通/顺延订阅；重复调用幂等返回 `alreadyPaid: true`；已取消/退款订单拒绝 |
 | POST | `/api/admin/orders/:id/cancel` | `{ note? }` | `{ success, order }`；仅 `pending`/`failed` 可取消 |
+| POST | `/api/admin/orders/:id/refund` | `{ note?, deductHours? }` | `{ success, order, alreadyRefunded, deductedHours, deductSkipped? }`；仅 `paid` 可退款/撤销，状态改 `refunded`；`deductHours` 默认 `true`，从当前同套餐有效订阅中扣回订单对应小时数（不足则直接到期），并写 `refund` 订阅记录与 `order.refunded` 审计；打赏码/线下订单需管理员先人工退款；重复调用幂等 |
 | POST | `/api/admin/orders/:id/sync` | `{}` | `{ success, order, paid, alreadyPaid, tradeState }`；管理员替任意微信订单主动查单 |
 | GET | `/api/admin/subscription-records` | `?userId=` | `{ success, records: [SubscriptionRecord] }`，最多返回最近 500 条 |
 | POST | `/api/admin/test-email` | `{ to }` | `{ success, message }`；SMTP 未配置返回 `503 EMAIL_NOT_CONFIGURED`；邮箱格式错误 `400` |
@@ -796,7 +799,7 @@
   "today_total": "0.01",
   "source": "微信支付",
   "account": "wxid_...",
-  "message_id": "605666197804486885"
+  "message_id": "msg_123456789"
 }
 ```
 
@@ -920,7 +923,7 @@ Payload 示例：
 
 ### 7.3 SubscriptionRecord
 
-来源 `source`：`trial`（新用户试用）、`admin`（管理员开通/延期）、`order`（订单支付/管理员确认收款）、`wechat`（微信支付）、`redeem`（兑换码）、`free`（免费套餐）。
+来源 `source`：`trial`（新用户试用）、`admin`（管理员开通/延期）、`adjust`（管理员修改到期/清空）、`refund`（退款撤销扣回）、`order`（订单支付/管理员确认收款）、`wechat`（微信支付）、`redeem`（兑换码）、`free`（免费套餐）。
 
 | 字段 | 说明 |
 |---|---|

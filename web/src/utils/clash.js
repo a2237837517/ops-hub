@@ -1,6 +1,7 @@
 // 生成 Clash / Mihomo 节点 YAML。和订阅里的 single node 格式保持一致。
 export function buildClashYaml(client, info, mode) {
-  const host = info?.publicHost || info?.host || '203.0.113.10';
+  const fallbackHost = typeof location !== 'undefined' && location.hostname ? location.hostname : '127.0.0.1';
+  const host = info?.publicHost || info?.host || fallbackHost;
   const port = info?.port || 10010;
   const pass = info?.token || '';
   const name = client.name || client.id;

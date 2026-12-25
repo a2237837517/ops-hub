@@ -203,6 +203,26 @@ test('套餐管理支持新增、修改、删除且每个套餐只配置一个�
   assert.match(accounts, /method: 'DELETE'/);
 });
 
+test('订单管理已支付订单支持退款撤销，用户管理支持改到期和清空订阅', () => {
+  const accounts = fs.readFileSync(path.join(ROOT, 'modules', 'accounts', 'frontend', 'app.js'), 'utf8');
+  assert.match(accounts, /data-refund-order=/);
+  assert.match(accounts, /admin\/orders\/\$\{encodeURIComponent\(order\.id\)\}\/refund/);
+  assert.match(accounts, /data-adjust-user=/);
+  assert.match(accounts, /data-clear-user=/);
+  assert.match(accounts, /\/subscription\/adjust/);
+  assert.match(accounts, /\/subscription\/clear/);
+  assert.match(accounts, /f\.type === 'checkbox'/);
+  assert.match(accounts, /type: 'datetime-local'/);
+  const server = fs.readFileSync(path.join(ROOT, 'modules', 'accounts', 'backend', 'server.js'), 'utf8');
+  assert.ok(server.includes('refundOrder'));
+  assert.ok(server.includes('adminAdjustSubscription'));
+  assert.ok(server.includes('adminClearSubscription'));
+  const service = fs.readFileSync(path.join(ROOT, 'modules', 'accounts', 'backend', 'service.js'), 'utf8');
+  assert.match(service, /refundOrder\(/);
+  assert.match(service, /adminAdjustSubscription\(/);
+  assert.match(service, /adminClearSubscription\(/);
+});
+
 test('账号中心我的客户端页面只展示在线与使用记录，文件和远程命令仅保留接口', () => {
   const accounts = fs.readFileSync(path.join(ROOT, 'modules', 'accounts', 'frontend', 'app.js'), 'utf8');
   assert.match(accounts, /使用记录/);

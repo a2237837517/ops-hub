@@ -158,6 +158,13 @@ function itemDurationText(item) {
   return item?.durationLabel || '-';
 }
 
+function toLocalDatetimeValue(value) {
+  const date = value ? new Date(value) : new Date();
+  if (Number.isNaN(date.getTime())) return '';
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
 function statusBadge(entitlement) {
   if (!entitlement) return '';
   if (entitlement.kind === 'admin') return '<span class="badge purple">管理员</span>';
@@ -564,7 +571,7 @@ function renderGuide() {
       body: `
         <p>在「概览」→「MCP 接口」点 <b>生成 MCP Key</b>（只显示一次，先复制保存），把生成的配置 JSON 填到 Claude / OpenCode 等 MCP 客户端。</p>
         <ul>
-          <li>MCP 地址：<code>https://accounts.example.com/accounts/mcp</code></li>
+          <li>MCP 地址：<code>${esc(state.mcpGateway?.url || 'https://accounts.example.com/accounts/mcp')}</code></li>
           <li>请求头：<code>Authorization: Bearer &lt;MCP Key&gt;</code></li>
         </ul>
       `,
@@ -925,6 +932,7 @@ function renderOrders() {
                   ${orderStatusBadge(order.status)}
                   ${order.transactionId ? `<div class="muted small mono">${esc(order.transactionId)}</div>` : ''}
                   ${order.paymentError ? `<div class="muted small" style="color:var(--red)">${esc(order.paymentError)}</div>` : ''}
+                  ${order.status === 'refunded' ? `<div class="muted small">${esc(order.refundedAt ? fmtDate(order.refundedAt) : '已退款')}${order.refundDeductedHours ? ` · 已扣回 ${esc(order.refundDeductedHours)} 小时` : ''}${order.refundNote ? ` · ${esc(order.refundNote)}` : ''}</div>` : ''}
                 </td>
                 <td>${esc(fmtDate(order.createdAt))}</td>
                 <td>
@@ -952,7 +960,7 @@ function renderOrders() {
                 <td>${esc(fmtDate(record.createdAt))}</td>
                 <td>${esc(record.planName || record.planId)}</td>
                 <td>${esc(itemDurationText(record))}</td>
-                <td><span class="badge ${record.source === 'admin' ? 'purple' : record.source === 'wechat' || record.source === 'order' ? 'green' : 'blue'}">${esc(record.sourceLabel || record.source)}</span></td>
+                <td><span class="badge ${record.source === 'refund' ? 'red' : record.source === 'admin' || record.source === 'adjust' ? 'purple' : record.source === 'wechat' || record.source === 'order' ? 'green' : 'blue'}">${esc(record.sourceLabel || record.source)}</span></td>
                 <td>${esc(record.note || '-')}${record.orderId ? `<div class="muted small mono">订单 ${esc(record.orderId)}</div>` : ''}</td>
                 <td>${esc(record.afterExpiresAt ? fmtDate(record.afterExpiresAt) : '-')}</td>
               </tr>
@@ -967,7 +975,7 @@ function renderOrders() {
 function renderAdminUsers() {
   return `
     <div class="page-head">
-      <div><h2>用户管理</h2><p>创建账号、分配角色、开通/延期订阅、重置密码。新用户默认有试用期。</p></div>
+      <div><h2>用户管理</h2><p>创建账号、分配角色、开通/延期、修改到期、清空订阅、重置密码。新用户默认有试用期。</p></div>
       <button class="btn" data-action="reload">刷新</button>
     </div>
     <div class="card">
@@ -1011,6 +1019,10 @@ function renderAdminUsers() {
               <td>
                 <div class="actions-row">
                   <button class="btn small primary" data-grant-user="${esc(user.id)}">开通/延期</button>
+                  ${user.role !== 'admin' ? `
+                    <button class="btn small" data-adjust-user="${esc(user.id)}">改到期</button>
+                    <button class="btn small danger" data-clear-user="${esc(user.id)}">清空订阅</button>
+                  ` : ''}
                   <button class="btn small" data-edit-user="${esc(user.id)}">编辑</button>
                   <button class="btn small" data-reset-user="${esc(user.id)}">重置密码</button>
                   <button class="btn small ${user.status === 'active' ? 'danger' : ''}" data-toggle-user="${esc(user.id)}" data-status="${user.status === 'active' ? 'disabled' : 'active'}">${user.status === 'active' ? '禁用' : '启用'}</button>
@@ -1056,7 +1068,10 @@ function renderAdminOrders() {
                       <button class="btn small danger" data-cancel-order="${esc(order.id)}">取消</button>
                     ` : ''}
                     ${order.paymentMethod === 'wechat' && ['pending', 'failed'].includes(order.status) ? `<button class="btn small" data-admin-sync-order="${esc(order.id)}">同步微信状态</button>` : ''}
-                    ${order.status === 'paid' ? `<span class="muted small">${esc(order.paidAt ? fmtDate(order.paidAt) : '已支付')}</span>` : ''}
+                    ${order.status === 'paid' ? `
+                      <span class="muted small">${esc(order.paidAt ? fmtDate(order.paidAt) : '已支付')}</span>
+                      <button class="btn small danger" data-refund-order="${esc(order.id)}">退款/撤销</button>
+                    ` : ''}
                   </div>
                 </td>
               </tr>
@@ -1078,7 +1093,7 @@ function renderAdminOrders() {
                 <td>${esc(record.username || record.userId)}</td>
                 <td>${esc(record.planName || record.planId)}</td>
                 <td>${esc(itemDurationText(record))}</td>
-                <td><span class="badge ${record.source === 'admin' ? 'purple' : record.source === 'wechat' || record.source === 'order' ? 'green' : 'blue'}">${esc(record.sourceLabel || record.source)}</span></td>
+                <td><span class="badge ${record.source === 'refund' ? 'red' : record.source === 'admin' || record.source === 'adjust' ? 'purple' : record.source === 'wechat' || record.source === 'order' ? 'green' : 'blue'}">${esc(record.sourceLabel || record.source)}</span></td>
                 <td>${esc(record.note || '-')}${record.orderId ? `<div class="muted small mono">订单 ${esc(record.orderId)}</div>` : ''}</td>
                 <td>${esc(record.afterExpiresAt ? fmtDate(record.afterExpiresAt) : '-')}</td>
               </tr>
@@ -1176,7 +1191,7 @@ function renderAdminPayments() {
   const s = state.adminSettings || {};
   const rp = s.rewardPay || {};
   const wx = s.wechatPay || {};
-  const notifyDefault = 'https://accounts.example.com/accounts/api/payments/wechat/notify';
+  const notifyDefault = new URL('api/payments/wechat/notify', document.baseURI).href;
   const rewardCallbackBase = `${API_BASE}payments/reward/notify`;
   const rewardCallbackUrl = rewardCallbackBase;
   const rewardQrPreview = `${API_BASE}payments/reward/qr?t=${Date.now()}`;
@@ -1698,6 +1713,9 @@ function openModal({ title, fields, submitText = '确定', danger = false, onSub
     if (f.type === 'textarea') {
       return `<div class="field"><label>${esc(f.label)}</label><textarea name="${esc(f.name)}" rows="${f.rows || 4}">${esc(f.value ?? '')}</textarea></div>`;
     }
+    if (f.type === 'checkbox') {
+      return `<div class="field"><label style="display:flex;align-items:center;gap:7px;cursor:pointer;color:var(--text)"><input type="checkbox" name="${esc(f.name)}" ${f.value ? 'checked' : ''} style="width:auto" /> ${esc(f.label)}</label></div>`;
+    }
     return `<div class="field"><label>${esc(f.label)}</label><input type="${esc(f.type || 'text')}" name="${esc(f.name)}" value="${esc(f.value ?? '')}" ${f.required ? 'required' : ''} ${f.min !== undefined ? `min="${f.min}"` : ''} ${f.max !== undefined ? `max="${f.max}"` : ''} ${f.step !== undefined ? `step="${f.step}"` : ''} placeholder="${esc(f.placeholder || '')}" /></div>`;
   }).join('');
   mask.innerHTML = `
@@ -1720,7 +1738,14 @@ function openModal({ title, fields, submitText = '确定', danger = false, onSub
     event.preventDefault();
     const fd = new FormData(event.target);
     const values = {};
-    for (const f of fields) values[f.name] = fd.get(f.name);
+    for (const f of fields) {
+      if (f.type === 'checkbox') {
+        const input = event.target.querySelector(`input[name="${f.name}"]`);
+        values[f.name] = Boolean(input?.checked);
+      } else {
+        values[f.name] = fd.get(f.name);
+      }
+    }
     try {
       await onSubmit(values);
       close();
@@ -2172,6 +2197,68 @@ $('#app').addEventListener('click', async (event) => {
     });
     return;
   }
+  const adjustBtn = event.target.closest('[data-adjust-user]');
+  if (adjustBtn) {
+    const user = state.adminUsers.find((u) => u.id === adjustBtn.dataset.adjustUser);
+    if (!user) return;
+    const mode = user.entitlement?.kind === 'trial' ? 'trial' : 'paid';
+    const currentPlanId = user.subscription?.planId || user.entitlement?.planId || state.plans[0]?.id || '';
+    const defaultExpiry = mode === 'trial'
+      ? (user.trialEndsAt || user.entitlement?.expiresAt)
+      : (user.subscription?.expiresAt || user.entitlement?.expiresAt);
+    const fields = [];
+    if (mode === 'paid') {
+      fields.push({
+        name: 'planId',
+        label: '套餐',
+        type: 'select',
+        options: state.plans.map((p) => ({ value: p.id, label: `${p.name}（${p.durationLabel || formatDurationHours(p.durationHours)}）` })),
+        value: currentPlanId,
+      });
+    }
+    fields.push({
+      name: 'expiresAt',
+      label: mode === 'trial' ? '试用到期时间' : '付费订阅到期时间',
+      type: 'datetime-local',
+      value: toLocalDatetimeValue(defaultExpiry || new Date(Date.now() + 24 * 3600 * 1000).toISOString()),
+      required: true,
+    });
+    fields.push({ name: 'note', label: '备注', type: 'text', value: '' });
+    openModal({
+      title: `修改到期：${user.username}`,
+      fields,
+      submitText: '保存',
+      onSubmit: async (values) => {
+        const ms = Date.parse(values.expiresAt);
+        if (!Number.isFinite(ms)) throw new Error('到期时间格式不正确');
+        const body = { mode, expiresAt: new Date(ms).toISOString(), note: values.note || '' };
+        if (mode === 'paid') body.planId = values.planId;
+        await api(`admin/users/${encodeURIComponent(user.id)}/subscription/adjust`, { method: 'POST', body });
+        toast('到期时间已更新');
+        await refreshAdminData('admin-users');
+        render();
+      },
+    });
+    return;
+  }
+  const clearBtn = event.target.closest('[data-clear-user]');
+  if (clearBtn) {
+    const user = state.adminUsers.find((u) => u.id === clearBtn.dataset.clearUser);
+    if (!user) return;
+    openModal({
+      title: `清空订阅：${user.username}`,
+      fields: [{ name: 'note', label: '备注（可选）', type: 'text', value: '' }],
+      submitText: '确认清空',
+      danger: true,
+      onSubmit: async (values) => {
+        await api(`admin/users/${encodeURIComponent(user.id)}/subscription/clear`, { method: 'POST', body: { note: values.note || '' } });
+        toast('订阅已清空，账号立即到期');
+        await refreshAdminData('admin-users');
+        render();
+      },
+    });
+    return;
+  }
   const resetBtn = event.target.closest('[data-reset-user]');
   if (resetBtn) {
     const user = state.adminUsers.find((u) => u.id === resetBtn.dataset.resetUser);
@@ -2211,6 +2298,34 @@ $('#app').addEventListener('click', async (event) => {
       onSubmit: async (values) => {
         await api(`admin/orders/${encodeURIComponent(payBtn.dataset.payOrder)}/pay`, { method: 'POST', body: { note: values.note } });
         toast('订单已支付，订阅已开通');
+        await refreshAdminData('admin-orders');
+        await refreshAdminSubscriptionRecords();
+        render();
+      },
+    });
+    return;
+  }
+  const refundBtn = event.target.closest('[data-refund-order]');
+  if (refundBtn) {
+    const order = state.adminOrders.find((o) => o.id === refundBtn.dataset.refundOrder);
+    if (!order) return;
+    const hours = Number(order.durationHours) || Math.round((Number(order.days) || 0) * 24) || 0;
+    openModal({
+      title: `退款/撤销订单：${order.id}`,
+      fields: [
+        { name: 'deductHours', type: 'checkbox', label: `同时扣回本订单开通的 ${hours} 小时（仅当前同套餐有效）`, value: true },
+        { name: 'note', label: '备注（请先在微信/线下完成退款）', type: 'text', value: '' },
+      ],
+      submitText: '确认退款/撤销',
+      danger: true,
+      onSubmit: async (values) => {
+        const data = await api(`admin/orders/${encodeURIComponent(order.id)}/refund`, {
+          method: 'POST',
+          body: { note: values.note || '', deductHours: Boolean(values.deductHours) },
+        });
+        if (data.alreadyRefunded) toast('该订单已退款/撤销');
+        else if (data.deductSkipped) toast(`订单已标记退款；${data.deductSkipped}`, 'warn');
+        else toast(data.deductedHours > 0 ? `订单已退款/撤销，已扣回 ${data.deductedHours} 小时` : '订单已退款/撤销');
         await refreshAdminData('admin-orders');
         await refreshAdminSubscriptionRecords();
         render();

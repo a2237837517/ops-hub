@@ -58,6 +58,8 @@ const SUBSCRIPTION_SOURCE_LABELS = {
   reward: '微信打赏码',
   redeem: '兑换码',
   admin: '管理员开通',
+  adjust: '管理员调整',
+  refund: '退款撤销',
   free: '免费套餐',
   trial: '免费试用',
 };
@@ -330,6 +332,12 @@ export class AccountsService {
       transactionId: order.transactionId || null,
       paymentError: order.paymentError || null,
       note: order.note || '',
+      refundedAt: order.refundedAt || null,
+      refundedBy: order.refundedBy || null,
+      refundNote: order.refundNote || '',
+      refundAmountCents: order.refundAmountCents ?? null,
+      refundDeductHours: order.refundDeductHours ?? null,
+      refundDeductedHours: order.refundDeductedHours ?? null,
     };
   }
 
@@ -982,15 +990,18 @@ export class AccountsService {
   }
 
   publicSubscriptionRecord(record) {
+    const hasExplicitHours = record.hours !== undefined && record.hours !== null && Number.isFinite(Number(record.hours));
+    const hours = hasExplicitHours ? Number(record.hours) : recordDurationHours(record);
+    const labelHours = hours > 0 ? hours : recordDurationHours(record);
     return {
       id: record.id,
       userId: record.userId,
       username: record.username || '',
       planId: record.planId,
       planName: record.planName,
-      hours: recordDurationHours(record),
+      hours,
       days: record.days,
-      durationLabel: formatDurationLabel(recordDurationHours(record)),
+      durationLabel: record.durationLabel || formatDurationLabel(labelHours),
       source: record.source,
       sourceLabel: record.sourceLabel || sourceLabel(record.source),
       orderId: record.orderId || null,
@@ -1272,6 +1283,93 @@ export class AccountsService {
     return this.publicOrder(order);
   }
 
+  refundOrder(orderId, admin, { note = '', deductHours = true } = {}) {
+    const order = this.state.orders[orderId];
+    if (!order) throw apiError(404, '订单不存在');
+    if (order.status === 'refunded') {
+      return { order: this.publicOrder(order), alreadyRefunded: true, deductedHours: 0 };
+    }
+    if (order.status !== 'paid') throw apiError(400, `订单状态为 ${order.status}，只有已支付订单可以退款/撤销`);
+    const now = nowSec();
+    const orderHours = orderDurationHours(order);
+    const user = this.getUser(order.userId);
+    const shouldDeduct = deductHours !== false;
+    let deductedHours = 0;
+    let remainingExpiresAt = null;
+    let deductSkipped = '';
+    let beforeExpiresAt = null;
+    if (shouldDeduct && user) {
+      const sub = user.subscription;
+      if (sub && Number(sub.expiresAt) > now && sub.planId === order.planId) {
+        beforeExpiresAt = Number(sub.expiresAt);
+        const subStartsAt = Number(sub.startsAt) || now;
+        const nextExpiresAt = beforeExpiresAt - Math.round(orderHours * HOUR);
+        if (nextExpiresAt > now) {
+          user.subscription = { ...sub, expiresAt: nextExpiresAt, updatedAt: nowIso() };
+          remainingExpiresAt = nextExpiresAt;
+          deductedHours = orderHours;
+        } else {
+          const remainSec = Math.max(0, beforeExpiresAt - now);
+          deductedHours = Math.round(Math.min(remainSec, orderHours * HOUR) / HOUR * 100) / 100;
+          user.subscription = null;
+          remainingExpiresAt = null;
+        }
+        user.updatedAt = nowIso();
+        if (!this.state.subscriptionRecords) this.state.subscriptionRecords = {};
+        const record = {
+          id: randomId('sub'),
+          userId: user.id,
+          username: user.username,
+          planId: order.planId,
+          planName: order.planName,
+          hours: 0,
+          days: 0,
+          durationLabel: remainingExpiresAt ? `扣回 ${orderHours} 小时` : '已到期',
+          source: 'refund',
+          sourceLabel: sourceLabel('refund'),
+          orderId: order.id,
+          codeId: null,
+          actorId: admin.id,
+          actorType: 'admin',
+          note: `退款撤销订单 ${order.id}${String(note || '').trim() ? `：${String(note).trim()}` : ''}`.slice(0, 300),
+          beforeExpiresAt,
+          afterExpiresAt: remainingExpiresAt,
+          startsAt: subStartsAt,
+          createdAt: nowIso(),
+        };
+        this.state.subscriptionRecords[record.id] = record;
+      } else if (sub && Number(sub.expiresAt) > now) {
+        deductSkipped = '当前订阅为其他套餐，未自动扣减时长';
+      } else {
+        deductSkipped = '当前没有生效中的付费订阅，未扣减时长';
+      }
+    } else if (shouldDeduct && !user) {
+      deductSkipped = '用户不存在，未扣减时长';
+    }
+    order.status = 'refunded';
+    order.refundedAt = nowIso();
+    order.refundedBy = admin.id;
+    order.refundNote = String(note || '').slice(0, 500);
+    order.refundAmountCents = Number(order.amountCents) || 0;
+    order.refundDeductHours = shouldDeduct;
+    order.refundDeductedHours = deductedHours;
+    this.store.save();
+    this.store.audit('order.refunded', {
+      actorId: admin.id,
+      orderId: order.id,
+      userId: order.userId,
+      planId: order.planId,
+      durationHours: orderHours,
+      amountCents: order.amountCents,
+      deductHours: shouldDeduct,
+      deductedHours,
+      remainingExpiresAt,
+      deductSkipped: deductSkipped || undefined,
+      note: String(note || '').slice(0, 300),
+    });
+    return { order: this.publicOrder(order), alreadyRefunded: false, deductedHours, deductSkipped };
+  }
+
   handleWechatNotify(headers, rawBody) {
     const cfg = this.state.settings.wechatPay || {};
     verifyWechatNotify(cfg, headers, rawBody);
@@ -1476,6 +1574,131 @@ export class AccountsService {
       planId,
       hours: numHours,
       days: Math.round((numHours / 24) * 100) / 100,
+      note: String(note || '').slice(0, 300),
+    });
+    return user;
+  }
+
+  adminAdjustSubscription(userId, admin, { mode = 'paid', planId, expiresAt, note = '' } = {}) {
+    const user = this.getUser(userId);
+    if (!user) throw apiError(404, '用户不存在');
+    if (user.role === 'admin') throw apiError(400, '管理员账号不受订阅限制，无需调整');
+    const parsedMs = Date.parse(String(expiresAt || ''));
+    if (!Number.isFinite(parsedMs)) throw apiError(400, '到期时间格式不正确');
+    const now = nowSec();
+    const expSec = Math.floor(parsedMs / 1000);
+    if (expSec <= 0) throw apiError(400, '到期时间非法');
+    if (expSec > now + MAX_DURATION_HOURS * HOUR) throw apiError(400, '到期时间不能超过 3650 天');
+    const beforeEnt = this.entitlementFor(user, now);
+    const beforeExpiresAt = beforeEnt.expiresAt || null;
+    let recordPlanId = '';
+    let recordPlanName = '';
+    let durationLabel = '';
+    if (mode === 'trial') {
+      const trialPlanId = user.trialPlanId || this.state.settings.trialPlanId || 'basic';
+      const plan = this.state.plans[trialPlanId] || this.state.plans.basic;
+      if (!plan) throw apiError(400, '试用套餐不存在');
+      user.trialPlanId = plan.id;
+      if (!user.trialStartedAt) user.trialStartedAt = now;
+      user.trialEndsAt = expSec;
+      recordPlanId = plan.id;
+      recordPlanName = `${plan.name}（试用）`;
+      durationLabel = expSec > now ? formatDurationLabel(Math.max(1, Math.round((expSec - now) / HOUR))) : '已到期';
+    } else {
+      const targetPlanId = String(planId || user.subscription?.planId || beforeEnt.planId || '').trim();
+      const plan = this.state.plans[targetPlanId];
+      if (!plan) throw apiError(400, '请选择套餐');
+      const currentSub = user.subscription;
+      const sameActive = currentSub && Number(currentSub.expiresAt) > now && currentSub.planId === plan.id;
+      user.subscription = {
+        planId: plan.id,
+        startsAt: sameActive ? (Number(currentSub.startsAt) || now) : now,
+        expiresAt: expSec,
+        source: 'admin',
+        updatedAt: nowIso(),
+      };
+      recordPlanId = plan.id;
+      recordPlanName = plan.name;
+      durationLabel = expSec > now ? formatDurationLabel(Math.max(1, Math.round((expSec - now) / HOUR))) : '已到期';
+    }
+    user.updatedAt = nowIso();
+    if (!this.state.subscriptionRecords) this.state.subscriptionRecords = {};
+    const record = {
+      id: randomId('sub'),
+      userId: user.id,
+      username: user.username,
+      planId: recordPlanId,
+      planName: recordPlanName,
+      hours: 0,
+      days: 0,
+      durationLabel,
+      source: 'adjust',
+      sourceLabel: sourceLabel('adjust'),
+      orderId: null,
+      codeId: null,
+      actorId: admin.id,
+      actorType: 'admin',
+      note: `管理员修改${mode === 'trial' ? '试用' : '付费'}到期时间${String(note || '').trim() ? `：${String(note).trim()}` : ''}`.slice(0, 300),
+      beforeExpiresAt,
+      afterExpiresAt: expSec,
+      startsAt: now,
+      createdAt: nowIso(),
+    };
+    this.state.subscriptionRecords[record.id] = record;
+    this.store.save();
+    this.store.audit('admin.subscription.adjust', {
+      actorId: admin.id,
+      userId,
+      mode: mode === 'trial' ? 'trial' : 'paid',
+      planId: recordPlanId,
+      expiresAt: expSec,
+      beforeExpiresAt,
+      note: String(note || '').slice(0, 300),
+    });
+    return user;
+  }
+
+  adminClearSubscription(userId, admin, { note = '' } = {}) {
+    const user = this.getUser(userId);
+    if (!user) throw apiError(404, '用户不存在');
+    if (user.role === 'admin') throw apiError(400, '管理员账号不受订阅限制，无需清空');
+    const now = nowSec();
+    const beforeEnt = this.entitlementFor(user, now);
+    const beforeExpiresAt = beforeEnt.expiresAt || null;
+    const recordPlanId = beforeEnt.planId || user.subscription?.planId || user.trialPlanId || '';
+    const recordPlanName = beforeEnt.planName || this.state.plans[recordPlanId]?.name || '订阅';
+    user.subscription = null;
+    user.trialEndsAt = now - 1;
+    user.updatedAt = nowIso();
+    if (!this.state.subscriptionRecords) this.state.subscriptionRecords = {};
+    const record = {
+      id: randomId('sub'),
+      userId: user.id,
+      username: user.username,
+      planId: recordPlanId,
+      planName: recordPlanName,
+      hours: 0,
+      days: 0,
+      durationLabel: '已清空',
+      source: 'adjust',
+      sourceLabel: sourceLabel('adjust'),
+      orderId: null,
+      codeId: null,
+      actorId: admin.id,
+      actorType: 'admin',
+      note: `管理员清空订阅/立即到期${String(note || '').trim() ? `：${String(note).trim()}` : ''}`.slice(0, 300),
+      beforeExpiresAt,
+      afterExpiresAt: null,
+      startsAt: now,
+      createdAt: nowIso(),
+    };
+    this.state.subscriptionRecords[record.id] = record;
+    this.store.save();
+    this.store.audit('admin.subscription.clear', {
+      actorId: admin.id,
+      userId,
+      planId: recordPlanId,
+      beforeExpiresAt,
       note: String(note || '').slice(0, 300),
     });
     return user;

@@ -608,6 +608,127 @@ test('plan management supports add/edit/delete with single hourly duration', asy
   assert.equal(deleteTrial.status, 400);
 });
 
+test('paid order refund revokes order and can deduct granted subscription hours', async (t) => {
+  const { base, app } = await startApp(t);
+  const adminToken = await loginAdmin(base);
+  const user = await createAndLoginUser(base, adminToken, 'refundbuyer');
+
+  const orderRes = await call(base, '/api/orders', { method: 'POST', token: user.token, body: { planId: 'pro' } });
+  assert.equal(orderRes.status, 200);
+  const order = orderRes.data.order;
+  const paid = await call(base, `/api/admin/orders/${order.id}/pay`, { method: 'POST', token: adminToken, body: {} });
+  assert.equal(paid.status, 200);
+  const grant = await call(base, `/api/admin/users/${user.user.id}/grant`, {
+    method: 'POST',
+    token: adminToken,
+    body: { planId: 'pro', hours: 24 },
+  });
+  assert.equal(grant.status, 200);
+
+  const meBefore = await call(base, '/api/me', { token: user.token });
+  const beforeExpiresAt = meBefore.data.entitlement.expiresAtSec;
+  assert.ok(meBefore.data.entitlement.hoursLeft >= 47);
+
+  const refund = await call(base, `/api/admin/orders/${order.id}/refund`, {
+    method: 'POST',
+    token: adminToken,
+    body: { note: '测试退款', deductHours: true },
+  });
+  assert.equal(refund.status, 200, JSON.stringify(refund.data));
+  assert.equal(refund.data.order.status, 'refunded');
+  assert.equal(refund.data.order.refundNote, '测试退款');
+  assert.equal(refund.data.order.refundDeductedHours, 24);
+  assert.equal(refund.data.deductedHours, 24);
+  assert.ok(refund.data.order.refundedAt);
+
+  const meAfter = await call(base, '/api/me', { token: user.token });
+  assert.equal(meAfter.data.entitlement.kind, 'paid');
+  assert.ok(Math.abs(meAfter.data.entitlement.expiresAtSec - (beforeExpiresAt - 24 * 3600)) <= 2);
+
+  const records = await call(base, '/api/subscription-records', { token: user.token });
+  const refundRecord = records.data.records.find((item) => item.source === 'refund' && item.orderId === order.id);
+  assert.ok(refundRecord);
+  assert.equal(refundRecord.sourceLabel, '退款撤销');
+
+  // 重复退款幂等，不重复扣减
+  const again = await call(base, `/api/admin/orders/${order.id}/refund`, { method: 'POST', token: adminToken, body: {} });
+  assert.equal(again.status, 200);
+  assert.equal(again.data.alreadyRefunded, true);
+  assert.equal(again.data.deductedHours, 0);
+
+  // 不勾选扣回时长：订单退款但订阅保持不动
+  const order2Res = await call(base, '/api/orders', { method: 'POST', token: user.token, body: { planId: 'pro' } });
+  const order2 = order2Res.data.order;
+  await call(base, `/api/admin/orders/${order2.id}/pay`, { method: 'POST', token: adminToken, body: {} });
+  const meBeforeNoDeduct = await call(base, '/api/me', { token: user.token });
+  const refundNoDeduct = await call(base, `/api/admin/orders/${order2.id}/refund`, {
+    method: 'POST',
+    token: adminToken,
+    body: { note: '补偿，不扣时长', deductHours: false },
+  });
+  assert.equal(refundNoDeduct.status, 200);
+  assert.equal(refundNoDeduct.data.order.status, 'refunded');
+  assert.equal(refundNoDeduct.data.deductedHours, 0);
+  const meAfterNoDeduct = await call(base, '/api/me', { token: user.token });
+  assert.equal(meAfterNoDeduct.data.entitlement.expiresAtSec, meBeforeNoDeduct.data.entitlement.expiresAtSec);
+  const stored = app.store.state.orders[order2.id];
+  assert.equal(stored.refundDeductHours, false);
+});
+
+test('admin can adjust exact expiry and clear user subscription', async (t) => {
+  const { base, app } = await startApp(t);
+  const adminToken = await loginAdmin(base);
+  const user = await createAndLoginUser(base, adminToken, 'expiryuser');
+
+  const targetTrial = new Date(Date.now() + 3 * 3600 * 1000);
+  let res = await call(base, `/api/admin/users/${user.user.id}/subscription/adjust`, {
+    method: 'POST',
+    token: adminToken,
+    body: { mode: 'trial', expiresAt: targetTrial.toISOString(), note: '试用改期' },
+  });
+  assert.equal(res.status, 200, JSON.stringify(res.data));
+  assert.ok(Math.abs(Date.parse(res.data.user.trialEndsAt) - targetTrial.getTime()) <= 1000);
+  let me = await call(base, '/api/me', { token: user.token });
+  assert.equal(me.data.entitlement.kind, 'trial');
+  assert.ok(me.data.entitlement.hoursLeft >= 2 && me.data.entitlement.hoursLeft <= 3);
+
+  const targetPaid = new Date(Date.now() + 48 * 3600 * 1000);
+  res = await call(base, `/api/admin/users/${user.user.id}/subscription/adjust`, {
+    method: 'POST',
+    token: adminToken,
+    body: { mode: 'paid', planId: 'pro', expiresAt: targetPaid.toISOString(), note: '付费改期' },
+  });
+  assert.equal(res.status, 200, JSON.stringify(res.data));
+  me = await call(base, '/api/me', { token: user.token });
+  assert.equal(me.data.entitlement.kind, 'paid');
+  assert.equal(me.data.entitlement.planId, 'pro');
+  assert.ok(Math.abs(Date.parse(me.data.entitlement.expiresAt) - targetPaid.getTime()) <= 1000);
+  const records = await call(base, '/api/subscription-records', { token: user.token });
+  const adjustRecord = records.data.records.find((item) => item.source === 'adjust' && item.note.includes('付费改期'));
+  assert.ok(adjustRecord);
+  assert.equal(adjustRecord.sourceLabel, '管理员调整');
+  assert.ok(records.data.records.some((item) => item.source === 'adjust' && item.note.includes('试用改期')));
+
+  res = await call(base, `/api/admin/users/${user.user.id}/subscription/clear`, {
+    method: 'POST',
+    token: adminToken,
+    body: { note: '测试清空' },
+  });
+  assert.equal(res.status, 200, JSON.stringify(res.data));
+  assert.equal(res.data.user.subscription, null);
+  me = await call(base, '/api/me', { token: user.token });
+  assert.equal(me.data.entitlement.kind, 'expired');
+  const stored = app.store.state.users[user.user.id];
+  assert.equal(stored.subscription, null);
+  assert.ok(stored.trialEndsAt < Math.floor(Date.now() / 1000));
+  const recordsAfter = await call(base, '/api/subscription-records', { token: user.token });
+  assert.ok(recordsAfter.data.records.some((item) => item.source === 'adjust' && item.note.includes('清空订阅')));
+
+  const adminMe = await call(base, '/api/me', { token: adminToken });
+  res = await call(base, `/api/admin/users/${adminMe.data.user.id}/subscription/clear`, { method: 'POST', token: adminToken, body: {} });
+  assert.equal(res.status, 400);
+});
+
 test('MCP gateway proxies with hidden upstream domain/IP and user capability token', async (t) => {
   const captured = [];
   const upstream = http.createServer((req, res) => {
@@ -1012,7 +1133,7 @@ test('customer side hides upstream core domain, serves its own client console AP
   const opsPage = await fetch(`${base}/ops/`, { redirect: 'manual' });
   assert.equal(opsPage.status, 302);
   const opsLocation = opsPage.headers.get('location') || '';
-  assert.match(opsLocation, /^https:\/\/www\.atsa\.cc\/accounts\/$/);
+  assert.match(opsLocation, /^https:\/\/accounts\.example\.com\/accounts\/$/);
   assert.ok(!opsLocation.includes(upstreamHost));
   assert.ok(!seenHosts.some((item) => item.url === '/ops/'));
 
