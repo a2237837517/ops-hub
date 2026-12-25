@@ -8,7 +8,7 @@ Agent 只主动出站连接，不需要公网 IP、端口映射、VPN 或 SSH；
 
 项目源码开放；不想自己部署可以直接使用在线托管版：
 
-**👉 https://accounts.example.com/accounts/**
+**👉 https://www.atsa.cc/accounts/**
 
 注册登录后可以下载绑定自己账号的专属客户端、选择套餐订阅，并生成 MCP Key 接入 AI。在线托管服务为付费订阅，用于支持项目持续维护。
 
