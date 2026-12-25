@@ -447,9 +447,9 @@ export class AccountsService {
     try {
       await sendMail(this.state.settings.email, {
         to: email,
-        subject: `Ops Hub 注册验证码：${code}`,
-        text: `你的 Ops Hub 注册验证码是：${code}\n${minutes} 分钟内有效，请不要转发给他人。`,
-        html: `<p>你的 Ops Hub 注册验证码是：</p><p style="font-size:26px;font-weight:700;letter-spacing:4px">${code}</p><p>${minutes} 分钟内有效，请不要转发给他人。</p>`,
+        subject: `注册验证码：${code}`,
+        text: `你的注册验证码是：${code}\n${minutes} 分钟内有效，请不要转发给他人。`,
+        html: `<p>你的注册验证码是：</p><p style="font-size:26px;font-weight:700;letter-spacing:4px">${code}</p><p>${minutes} 分钟内有效，请不要转发给他人。</p>`,
       });
     } catch (error) {
       this.emailCodes.delete(key);

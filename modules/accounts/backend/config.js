@@ -44,7 +44,7 @@ const DEFAULTS = {
     user: '',
     password: '',
     from: '',
-    fromName: 'Ops Hub',
+    fromName: '',
   },
   wechatPay: {
     enabled: false,

@@ -53,7 +53,7 @@ node index.js --config ../config.json
   "email": {
     "host": "smtp.example.com", "port": 465, "secure": true, "requireTls": false,
     "user": "noreply@example.com", "password": "smtp-password",
-    "from": "noreply@example.com", "fromName": "Ops Hub"
+    "from": "noreply@example.com", "fromName": ""
   },
   "wechatPay": {
     "appId": "wx-appid", "mchId": "1900000001",

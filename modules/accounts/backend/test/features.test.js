@@ -205,7 +205,7 @@ test('registration defaults off; enable + email code registration works', async 
         user: 'smtp-user',
         password: 'smtp-pass',
         from: 'noreply@test.local',
-        fromName: 'Ops Hub',
+        fromName: '',
       },
     },
   });
@@ -223,6 +223,17 @@ test('registration defaults off; enable + email code registration works', async 
   const mail = await smtp.nextMessage();
   const code = extractCodeFromMail(mail);
   assert.match(mail, /Subject: =\?UTF-8\?B\?/);
+  const subjectMatch = /Subject: =\?UTF-8\?B\?([^?]+)\?=/.exec(mail);
+  assert.ok(subjectMatch);
+  const decodedSubject = Buffer.from(subjectMatch[1], 'base64').toString('utf8');
+  assert.match(decodedSubject, /^注册验证码：\d{6}$/);
+  assert.ok(!decodedSubject.includes('Ops Hub'));
+  const bodyMatch = /Content-Transfer-Encoding: base64\r\n\r\n([\s\S]*?)(?:\r\n--|\r\n?$)/.exec(mail);
+  assert.ok(bodyMatch);
+  const decodedBody = Buffer.from(bodyMatch[1].replace(/\s+/g, ''), 'base64').toString('utf8');
+  assert.match(decodedBody, /你的注册验证码是：\d{6}/);
+  assert.ok(!decodedBody.includes('Ops Hub'));
+  assert.match(mail, /From: noreply@test\.local/);
 
   // wrong code rejected
   res = await call(base, '/api/auth/register', {

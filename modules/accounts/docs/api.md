@@ -668,7 +668,7 @@
     "sessionTtlSec": 604800,
     "enrollmentTtlSec": 86400,
     "registration": { "enabled": false, "codeTtlSec": 600, "resendCooldownSec": 60, "maxCodesPerHour": 5 },
-    "email": { "host": "", "port": 465, "secure": true, "requireTls": false, "user": "", "password": "", "from": "", "fromName": "Ops Hub", "hasPassword": false },
+    "email": { "host": "", "port": 465, "secure": true, "requireTls": false, "user": "", "password": "", "from": "", "fromName": "", "hasPassword": false },
     "wechatPay": { "appId": "", "mchId": "", "apiV3Key": "", "merchantSerialNo": "", "merchantPrivateKey": "", "platformSerialNo": "", "platformPublicKey": "", "notifyUrl": "https://accounts.example.com/accounts/api/payments/wechat/notify", "apiBase": "https://api.mch.weixin.qq.com", "hasApiV3Key": false, "hasMerchantPrivateKey": false, "hasPlatformPublicKey": false },
     "mcpGateway": { "enabled": true, "upstreamScheme": "https", "upstreamDomain": "…", "upstreamIp": "…", "upstreamPort": 443, "upstreamPath": "/ops/mcp", "publicUrl": "https://accounts.example.com/accounts/mcp", "keyTtlSec": 0 },
     "emailConfigured": false,

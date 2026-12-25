@@ -70,7 +70,7 @@ export async function createWechatNativeOrder(cfg, { outTradeNo, description, am
   const bodyObj = {
     appid: String(cfg.appId).trim(),
     mchid: String(cfg.mchId).trim(),
-    description: String(description || 'Ops Hub 订阅').slice(0, 120),
+    description: String(description || '账号中心订阅').slice(0, 120),
     out_trade_no: String(outTradeNo),
     notify_url: String(cfg.notifyUrl).trim(),
     amount: { total, currency: 'CNY' },

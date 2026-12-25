@@ -1121,9 +1121,9 @@ export function createAccountsServer({ config, logger = console }) {
     }
     await sendMail(store.state.settings.email, {
       to,
-      subject: 'Ops Hub 测试邮件',
-      text: '这是一封来自 Ops Hub 账号中心的测试邮件，说明 SMTP 配置可用。',
-      html: '<p>这是一封来自 Ops Hub 账号中心的测试邮件，说明 SMTP 配置可用。</p>',
+      subject: '测试邮件',
+      text: '这是一封测试邮件，说明 SMTP 配置可用。',
+      html: '<p>这是一封测试邮件，说明 SMTP 配置可用。</p>',
     });
     store.audit('admin.test_email', { actorId: auth.user.id, to });
     return { success: true, message: '测试邮件已发送' };

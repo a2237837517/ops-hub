@@ -1277,7 +1277,7 @@ function renderAdminSettings() {
           <div class="field"><label>SMTP 用户名</label><input type="text" name="emailUser" value="${esc(email.user || '')}" placeholder="发件账号" /></div>
           <div class="field"><label>SMTP 密码/授权码 ${email.hasPassword ? '（已配置）' : ''}</label><input type="password" name="emailPassword" value="" placeholder="${email.hasPassword ? '已配置，留空保持不变' : 'SMTP 密码或授权码'}" /></div>
           <div class="field"><label>发件人邮箱</label><input type="email" name="emailFrom" value="${esc(email.from || '')}" placeholder="例如 noreply@example.com" /></div>
-          <div class="field"><label>发件人名称</label><input type="text" name="emailFromName" value="${esc(email.fromName || 'Ops Hub')}" /></div>
+          <div class="field"><label>发件人名称（可选）</label><input type="text" name="emailFromName" value="${esc(email.fromName || '')}" placeholder="留空只显示发件邮箱" /></div>
         </div>
         <div class="actions-row" style="margin-top:8px">
           <label style="display:flex;align-items:center;gap:6px;font-size:13px"><input type="checkbox" name="emailSecure" ${email.secure !== false ? 'checked' : ''} /> 直连 SSL（如 465）</label>
