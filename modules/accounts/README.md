@@ -7,6 +7,7 @@
 - `frontend/`：静态 SPA（`index.html` / `app.js` / `styles.css`），由 backend 托管或由 nginx 单独托管，调用 `/api/*`。
 - 默认不启用时核心完全不受影响；启用后核心配置 `accounts.enabled=true` + 本模块公钥即可。
 - 老的全局 `adminToken` / `mcpToken` / `enrollmentToken` 继续有效；老安装包注册的客户端 `ownerId=null`（系统资产，普通用户看不到）。
+- 文档：**[接口文档](docs/api.md)**、**[设计说明](docs/design.md)**（架构、签名凭证契约、支付/订阅、客户端安装、MCP 网关和隐藏真实上游、部署安全）。
 
 ## 运行
 
@@ -35,7 +36,8 @@ node index.js --config ../config.json
   "core": {
     "agentUrl": "wss://mcp.example.com/agent",
     "opsUiUrl": "https://mcp.example.com/ops/",
-    "downloadsUrl": "https://mcp.example.com/downloads/"
+    "downloadsUrl": "https://mcp.example.com/downloads/",
+    "publicBaseUrl": "https://accounts.example.com/accounts/"
   },
   "mcpGateway": {
     "enabled": true,
@@ -105,23 +107,26 @@ node index.js --config ../config.json
 
 ## 完整功能（商业闭环）
 
-- 用户：管理员创建/编辑/禁用/重置密码；邮箱验证码自助注册（默认关闭，可在系统设置开启并配置 SMTP）
+- 用户：管理员创建/编辑/禁用/重置密码；登录支持用户名或邮箱；用户自助改密；邮箱验证码自助注册（默认关闭，可在系统设置开启并配置 SMTP）
 - 套餐：基础版/专业版能力与限额；1天/5天/7天/1个月/1年时长与价格可在线修改
-- 收费：管理员手动确认订单；兑换码；微信支付 Native 扫码（填入 AppID/商户号/APIv3Key/商户私钥/平台证书后自动启用，回调 `/accounts/api/payments/wechat/notify`）
-- 订阅：付费自动开通/顺延；到期自动降级；管理员手动开通/延期
-- 客户端：一次性签名注册凭证绑定 `ownerId`，受套餐 `maxClients` 限制
-- MCP 接口：账号中心统一网关 `/accounts/mcp`，真实 MCP 域名/IP 只在服务端配置（支持 IP 直连 + 域名做 Host/SNI）；按用户生成可撤销 MCP Key，Key 跟随订阅到期，可设最长有效期
-- 审计：登录、注册、用户/订单/套餐/设置/MCP Key/订阅操作写 `audit.jsonl`
+- 收费：管理员手动确认订单；兑换码；微信支付 Native 扫码（填入 AppID/商户号/APIv3Key/商户私钥/平台证书后自动启用，回调 `/accounts/api/payments/wechat/notify`）；重复点击订阅复用待支付订单
+- 订阅：付费自动开通/顺延；到期自动降级；管理员手动开通/延期；所有开通/变更来源（试用/管理员/订单/微信/兑换码/免费）统一写入订阅记录
+- 客户端：下载已写入绑定当前账号配置的专属安装包（Windows/Linux）；或使用一次性签名注册凭证，绑定 `ownerId`，受套餐 `maxClients` 限制；Agent WebSocket 走账号中心网关 `/accounts/agent`
+- 隐藏真实上游：客户侧 Agent 连接、MCP 网关、下载、运维面板全部走账号中心 `/accounts/...`；真实核心域名/IP 只在服务端配置和管理员设置中
+- MCP 接口：账号中心统一网关 `/accounts/mcp`，按用户生成可撤销 MCP Key，Key 跟随订阅到期并可设最长有效期；核心按用户能力过滤工具并只返回本人客户端/任务
+- 审计：登录、注册、用户/订单/套餐/设置/MCP Key/安装包/订阅操作写 `audit.jsonl`
 
 ## API 概览
 
-公开：`GET /health`、`GET /api/public-key`、`GET /api/catalog`、`GET /api/plans`、`GET /api/auth/config`、`POST /api/auth/login`、`POST /api/auth/send-register-code`、`POST /api/auth/register`
+完整字段、请求/响应示例与错误码见 **[docs/api.md](docs/api.md)**；架构与流程设计见 **[docs/design.md](docs/design.md)**。
 
-登录用户：`GET /api/me`、`POST /api/token`、`POST /api/enrollment-token`、`GET/POST /api/orders`、`POST /api/orders/:id/sync`、`POST /api/redeem`、`GET/POST /api/mcp-keys`、`POST /api/mcp-keys/:id/revoke`
+公开：`GET /health`、`GET /api/public-key`、`GET /api/catalog`、`GET /api/plans`、`GET /api/auth/config`、`POST /api/auth/login`、`POST /api/auth/send-register-code`、`POST /api/auth/register`、`POST /api/payments/wechat/notify`、`GET /api/downloads/private/:token/:filename`
 
-MCP 网关：`POST/GET/DELETE /mcp`（`Authorization: Bearer <MCP Key>` 或 `?key=`），上游真实地址由管理员系统设置动态配置
+登录用户：`GET /api/me`、`POST /api/token`、`POST /api/agent-package`、`POST /api/enrollment-token`、`GET /api/subscription-records`、`GET/POST /api/orders`、`GET /api/orders/:id`、`POST /api/orders/:id/sync`、`POST /api/redeem`、`GET/POST /api/mcp-keys`、`POST /api/mcp-keys/:id/revoke`
 
-管理员：`/api/admin/users*`、`/api/admin/orders*`、`/api/admin/plans*`、`/api/admin/redemption-codes*`、`/api/admin/settings`、`/api/admin/test-email`、`/api/admin/audit`
+网关/代理：`POST/GET/DELETE /accounts/mcp`（MCP Key）、`wss://<账号域名>/accounts/agent`（Agent WebSocket）、`GET /accounts/downloads/*`（安装包代理）、`/accounts/ops/*`（运维面板代理）
+
+管理员：`/api/admin/users*`、`/api/admin/orders*`、`/api/admin/subscription-records`、`/api/admin/plans*`、`/api/admin/redemption-codes*`、`/api/admin/settings`、`/api/admin/test-email`、`/api/admin/audit`
 
 ## 测试
 
