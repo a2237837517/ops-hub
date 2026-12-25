@@ -1199,7 +1199,7 @@ function renderAdminUsers() {
     <div class="card">
       <h3>创建用户</h3>
       <form id="create-user-form" class="form-row">
-        <div class="field"><label>用户名</label><input type="text" name="username" placeholder="3-32 位字母数字._-" required /></div>
+        <div class="field"><label>用户名</label><input type="text" name="username" placeholder="字母数字._- 或邮箱地址" required /></div>
         <div class="field"><label>显示名</label><input type="text" name="displayName" placeholder="可选" /></div>
         <div class="field"><label>邮箱</label><input type="email" name="email" placeholder="可选" /></div>
         <div class="field"><label>角色</label><select name="role"><option value="user">普通用户</option><option value="admin">管理员</option></select></div>
@@ -2300,6 +2300,7 @@ $('#app').addEventListener('click', async (event) => {
     openModal({
       title: `编辑用户：${user.username}`,
       fields: [
+        { name: 'username', label: '用户名（可填邮箱）', type: 'text', value: user.username || '', required: true },
         { name: 'displayName', label: '显示名', type: 'text', value: user.displayName || '' },
         { name: 'email', label: '邮箱', type: 'email', value: user.email || '' },
         { name: 'role', label: '角色', type: 'select', options: [{ value: 'user', label: '普通用户' }, { value: 'admin', label: '管理员' }], value: user.role },
@@ -2308,7 +2309,7 @@ $('#app').addEventListener('click', async (event) => {
       onSubmit: async (values) => {
         await api(`admin/users/${encodeURIComponent(user.id)}`, {
           method: 'PATCH',
-          body: { displayName: values.displayName, email: values.email, role: values.role },
+          body: { username: values.username, displayName: values.displayName, email: values.email, role: values.role },
         });
         toast('用户信息已更新');
         await refreshAdminData('admin-users');

@@ -504,6 +504,12 @@ export class AccountsService {
   updateUser(admin, userId, patch = {}) {
     const user = this.getUser(userId);
     if (!user) throw apiError(404, '用户不存在');
+    if (patch.username !== undefined) {
+      const username = validateUsername(patch.username);
+      const existing = this.findUserByUsername(username);
+      if (existing && existing.id !== userId) throw apiError(409, '用户名已存在');
+      user.username = username;
+    }
     if (patch.displayName !== undefined) {
       user.displayName = String(patch.displayName || user.username).trim().slice(0, 80);
     }

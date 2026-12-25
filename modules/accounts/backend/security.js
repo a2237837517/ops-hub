@@ -95,8 +95,11 @@ export function loadOrCreateKeys(keysDir) {
 
 export function validateUsername(value) {
   const username = String(value || '').trim();
+  if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(username) && username.length <= 200) {
+    return username.toLowerCase();
+  }
   if (!/^[A-Za-z0-9_.-]{3,32}$/.test(username)) {
-    throw Object.assign(new Error('用户名需为 3-32 位字母、数字、点、下划线或连字符'), { status: 400 });
+    throw Object.assign(new Error('用户名需为 3-32 位字母、数字、点、下划线、连字符，或有效邮箱地址'), { status: 400 });
   }
   return username;
 }

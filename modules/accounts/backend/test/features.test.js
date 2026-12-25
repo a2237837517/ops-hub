@@ -1203,3 +1203,25 @@ test('微信打赏码收款：上传收款码、随机小数尾数订单、wecha
   assert.equal(res.data.order.id, second.data.order.id);
   assert.equal(res.data.order.status, 'paid');
 });
+
+test('user management supports email-style username update and login', async (t) => {
+  const { base } = await startApp(t);
+  const adminToken = await loginAdmin(base);
+  const user = await createAndLoginUser(base, adminToken, 'oldname');
+  const updated = await call(base, `/api/admin/users/${user.user.id}`, {
+    method: 'PATCH',
+    token: adminToken,
+    body: { username: 'admin@example.com', email: 'admin@example.com' },
+  });
+  assert.equal(updated.status, 200, JSON.stringify(updated.data));
+  assert.equal(updated.data.user.username, 'admin@example.com');
+  assert.equal(updated.data.user.email, 'admin@example.com');
+  const login = await call(base, '/api/auth/login', {
+    method: 'POST',
+    body: { username: 'admin@example.com', password: 'UserPass123!' },
+  });
+  assert.equal(login.status, 200);
+  assert.equal(login.data.user.id, user.user.id);
+  const me = await call(base, '/api/me', { token: login.data.token });
+  assert.equal(me.data.user.username, 'admin@example.com');
+});
