@@ -203,7 +203,7 @@ func buildCommand(msg Incoming) *exec.Cmd {
 	shell := strings.ToLower(msg.Shell)
 	if runtime.GOOS == "windows" {
 		if shell == "powershell" || shell == "pwsh" {
-			return exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", msg.Command)
+			return exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-Command", msg.Command)
 		}
 		return exec.Command("cmd.exe", "/d", "/s", "/c", msg.Command)
 	}

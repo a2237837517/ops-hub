@@ -85,9 +85,6 @@ func configureProcess(cmd *exec.Cmd) {
 
 func isServiceMode() bool { return false }
 
-// serviceName 只在 Windows 服务安装/升级时使用；Linux 用 systemd 固定名字。
-var serviceName = "ops-hub-agent"
-
 func runService(_ string) error {
 	return fmt.Errorf("linux 请使用 scripts/install-linux.sh 安装 systemd 服务")
 }
@@ -107,7 +104,7 @@ func currentUserName() string {
 	return ""
 }
 
-func applyUpgrade(exePath, newPath, _ string) error {
+func applyUpgrade(exePath, newPath string) error {
 	// 运行中的二进制不能直接覆盖（ETXTBSY），先改名再放新文件。
 	// 服务模式用 systemctl 拉起；前台模式按原命令行重新启动。
 	args := strings.Join(os.Args[1:], " ")
@@ -144,5 +141,3 @@ rm -f "$0"
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	return cmd.Start()
 }
-
-func osGeteuid() int { return os.Geteuid() }
