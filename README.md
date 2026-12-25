@@ -568,10 +568,10 @@ Optional per-user audit: declare an upstream credential slot so every gateway us
 | `ops_exec_multi` | Run the same command in parallel across multiple clients (up to 50) with per-client results |
 | `ops_run_script` | Write a temp script, run it, read output and delete it in one call; new agents use `scriptFile` directly without `cmd /c powershell` wrapping |
 | `ops_wait` | Wait until a port listens / a process exists / a file appears / a job finishes; new agents use native `sys.wait` RPC with no shell polling |
-| `ops_list_processes` | Native process list/filter (no shell), Agent ≥ 0.1.32 |
-| `ops_list_ports` | Native listening/connection ports with PID and process name, Agent ≥ 0.1.32 |
-| `ops_services` | List system services or start/stop/restart one, Agent ≥ 0.1.32 |
-| `ops_shell_session` | Manage persistent shell sessions (`list`/`open`/`close`); use `sessionId` with `ops_exec` to preserve cwd/env/shell state |
+| `ops_list_processes` | Native process list/filter (no shell), Agent 0.1.32 full build only (removed in 0.1.33) |
+| `ops_list_ports` | Native listening/connection ports with PID and process name, Agent 0.1.32 full build only (removed in 0.1.33) |
+| `ops_services` | List system services or start/stop/restart one, Agent 0.1.32 full build only (removed in 0.1.33) |
+| `ops_shell_session` | Manage persistent shell sessions (`list`/`open`/`close`); Agent 0.1.32 full build only (removed in 0.1.33) |
 | `ops_fetch_url` | Client downloads a URL straight to its own disk (no hub relay); optional SHA-256/size check. Requires Agent ≥ 0.1.25 |
 | `ops_exec_output` | Read incremental output by byte offset, or head-tail/tail view |
 | `ops_exec_cancel` | Terminate a job (process tree) |
@@ -588,7 +588,7 @@ Optional per-user audit: declare an upstream credential slot so every gateway us
 | `ops_agent_package` | Build preconfigured Agent installers with `config.json` embedded; defaults to all Windows/Linux architectures and returns 24h private URLs |
 | `ops_access_info` | Return admin URL, token-login URL, admin/enrollment tokens, download page and endpoints |
 
-Agent 0.1.32 adds binary output/file frames (`binaryChunks`), UTF-8-safe streaming decoding, larger 1MB transfer chunks with a sliding upload/download window, real-time job output via SSE (`/api/jobs/:id/stream`), and a task center view in the admin UI. Old agents keep the JSON/base64 compatibility path.
+Agent 0.1.32 added binary output/file frames (`binaryChunks`), UTF-8-safe streaming decoding, larger 1MB transfer chunks, persistent shell sessions, native process/port/service queries and `detached` jobs. **Agent 0.1.33 rolls the client back to the 0.1.31 feature set** (regular command exec, files, transfers, upgrade watchdog, tunnels/proxy, service install) and removes the 0.1.32 persistent PowerShell/cmd session, process/port/service scanning and detached-job code to reduce antivirus false positives. Hub/MCP new tools simply report unsupported against 0.1.33 agents; binaryChunks and JSON/base64 compatibility paths are selected by agent feature flags.
 
 Output is intentionally bounded: `ops_exec` returns at most 64KB by default and stores the full log under `data/jobs/`. Long output defaults to **head+tail** (both ends, middle elided) because the interesting lines are usually at the end; use `outputMode:"tail"` for log triage or continue with `ops_exec_output` and `next_offset`.
 

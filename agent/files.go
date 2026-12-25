@@ -90,14 +90,13 @@ type UploadTransfer struct {
 }
 
 type DownloadTransfer struct {
-	ID        string
-	Path      string
-	File      *os.File
-	Size      int64
-	Offset    int64
-	ChunkSize int64
-	AckCh     chan int64
-	Cancel    context.CancelFunc
+	ID     string
+	Path   string
+	File   *os.File
+	Size   int64
+	Offset int64
+	AckCh  chan int64
+	Cancel context.CancelFunc
 }
 
 func resolvePath(cfg *Config, value string) (string, error) {
@@ -796,16 +795,10 @@ func (a *Agent) uploadChunk(msg Incoming) {
 		a.sendUploadError(msg.TransferID, fmt.Errorf("upload transfer not found"))
 		return
 	}
-	var data []byte
-	if msg.RawData != nil {
-		data = msg.RawData
-	} else {
-		var err error
-		data, err = base64.StdEncoding.DecodeString(msg.Data)
-		if err != nil {
-			a.sendUploadError(msg.TransferID, err)
-			return
-		}
+	data, err := base64.StdEncoding.DecodeString(msg.Data)
+	if err != nil {
+		a.sendUploadError(msg.TransferID, err)
+		return
 	}
 	tr.mu.Lock()
 	if tr.Finalizing {
@@ -923,22 +916,14 @@ func (a *Agent) startDownload(msg Incoming) {
 		}
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	chunkSize := msg.ChunkSize
-	if chunkSize < 64*1024 {
-		chunkSize = 1024 * 1024
-	}
-	if chunkSize > 4*1024*1024 {
-		chunkSize = 4 * 1024 * 1024
-	}
 	tr := &DownloadTransfer{
-		ID:        msg.TransferID,
-		Path:      path,
-		File:      f,
-		Size:      stat.Size(),
-		Offset:    msg.Offset,
-		ChunkSize: chunkSize,
-		AckCh:     make(chan int64, 64),
-		Cancel:    cancel,
+		ID:     msg.TransferID,
+		Path:   path,
+		File:   f,
+		Size:   stat.Size(),
+		Offset: msg.Offset,
+		AckCh:  make(chan int64, 1),
+		Cancel: cancel,
 	}
 	a.downMu.Lock()
 	a.downloads[tr.ID] = tr
@@ -959,21 +944,8 @@ func (a *Agent) runDownload(ctx context.Context, tr *DownloadTransfer) {
 	if tr.Offset > 0 {
 		hash.Reset()
 	}
-	const downloadWindow = 8
-	buf := make([]byte, int(tr.ChunkSize))
+	buf := make([]byte, 256*1024)
 	offset := tr.Offset
-	inflight := 0
-	waitOneAck := func() bool {
-		select {
-		case <-tr.AckCh:
-			return true
-		case <-time.After(60 * time.Second):
-			a.sendDownloadError(tr.ID, fmt.Errorf("等待 hub ack 超时"))
-			return false
-		case <-ctx.Done():
-			return false
-		}
-	}
 	for {
 		n, err := tr.File.Read(buf)
 		if n > 0 {
@@ -981,30 +953,22 @@ func (a *Agent) runDownload(ctx context.Context, tr *DownloadTransfer) {
 			if tr.Offset == 0 {
 				hash.Write(chunk)
 			}
-			var sendErr error
-			if a.binaryChunks.Load() {
-				sendErr = a.sendBinaryFrame(binaryKindFileDownload, map[string]any{
-					"transferId": tr.ID,
-					"offset":     offset,
-				}, chunk)
-			} else {
-				sendErr = a.send(map[string]any{
-					"type":       "file.download.chunk",
-					"transferId": tr.ID,
-					"offset":     offset,
-					"data":       base64.StdEncoding.EncodeToString(chunk),
-				})
-			}
-			if sendErr != nil {
+			if sendErr := a.send(map[string]any{
+				"type":       "file.download.chunk",
+				"transferId": tr.ID,
+				"offset":     offset,
+				"data":       base64.StdEncoding.EncodeToString(chunk),
+			}); sendErr != nil {
 				a.sendDownloadError(tr.ID, sendErr)
 				return
 			}
-			inflight++
-			if inflight >= downloadWindow {
-				if !waitOneAck() {
-					return
-				}
-				inflight--
+			select {
+			case <-tr.AckCh:
+			case <-time.After(60 * time.Second):
+				a.sendDownloadError(tr.ID, fmt.Errorf("等待 hub ack 超时"))
+				return
+			case <-ctx.Done():
+				return
 			}
 			transferThrottle(n, a.cfg.MaxTransferKBps)
 			offset += int64(n)
@@ -1016,12 +980,6 @@ func (a *Agent) runDownload(ctx context.Context, tr *DownloadTransfer) {
 			a.sendDownloadError(tr.ID, err)
 			return
 		}
-	}
-	for inflight > 0 {
-		if !waitOneAck() {
-			return
-		}
-		inflight--
 	}
 	sum := ""
 	if tr.Offset == 0 {

@@ -78,12 +78,6 @@ func main() {
 	case "version", "--version", "-v":
 		fmt.Printf("ops-hub-agent %s (%s/%s)\n", Version, runtime.GOOS, runtime.GOARCH)
 
-	case "doctor":
-		if err := runDoctor(*configPath); err != nil {
-			fmt.Fprintf(os.Stderr, "doctor: %v\n", err)
-			os.Exit(1)
-		}
-
 	case "help", "--help", "-h":
 		printUsage()
 
@@ -148,7 +142,6 @@ func printUsage() {
   ops-agent watchdog --target-exe ... --backup ... --target-service ... --marker ... --state ...
                                              Windows: 升级看门狗（服务模式，由 agent 自动安装）
   ops-agent version
-  ops-agent doctor [--config config.json]       本地自检（配置/目录/shell/执行能力/特性）
   ops-agent help
 
 说明:
@@ -176,48 +169,4 @@ func resetIdentity(configPath string) {
 	}
 	fmt.Printf("已重置客户端身份: %s\n", cfg.ClientID)
 	fmt.Println("如果服务正在运行，请先执行: sc stop OpsHubAgent（Windows）或 systemctl stop ops-hub-agent（Linux），再启动。")
-}
-
-func runDoctor(configPath string) error {
-	cfg, err := LoadConfig(configPath)
-	if err != nil {
-		return err
-	}
-	issues := 0
-	fmt.Printf("version: %s (%s/%s)\n", Version, runtime.GOOS, runtime.GOARCH)
-	fmt.Printf("config: %s\n", configPath)
-	fmt.Printf("clientId: %s\n", cfg.ClientID)
-	fmt.Printf("server: %s\n", cfg.Server)
-	fmt.Printf("spoolDir: %s\n", cfg.SpoolDir)
-	if f, err := os.CreateTemp(cfg.SpoolDir, "doctor-*"); err != nil {
-		fmt.Printf("spoolWritable: false (%v)\n", err)
-		issues++
-	} else {
-		name := f.Name()
-		_ = f.Close()
-		_ = os.Remove(name)
-		fmt.Println("spoolWritable: true")
-	}
-	caps := probeShellCaps()
-	fmt.Printf("elevated: %v\n", caps.Elevated)
-	fmt.Printf("defaultShell: %s\n", caps.DefaultShell)
-	fmt.Printf("preferredShell: %s\n", caps.Preferred)
-	for _, sh := range caps.Shells {
-		fmt.Printf("shell: name=%s path=%s version=%s\n", sh.Name, sh.Path, sh.Version)
-	}
-	for _, feat := range agentFeatures() {
-		fmt.Printf("feature: %s\n", feat)
-	}
-	logger := NewLogger(cfg)
-	defer logger.Close()
-	agent := NewAgent(cfg, logger)
-	health := agent.probeExec()
-	fmt.Printf("execHealth: ok=%v exitCode=%d error=%s\n", health.OK, health.ExitCode, health.Error)
-	if !health.OK {
-		issues++
-	}
-	if issues > 0 {
-		return fmt.Errorf("发现 %d 项问题", issues)
-	}
-	return nil
 }

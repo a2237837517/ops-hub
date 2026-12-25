@@ -11,7 +11,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
-	"syscall"
 )
 
 func defaultSpoolDir() string {
@@ -87,15 +86,3 @@ func applyUpgrade(_, _, _ string) error {
 }
 
 func osGeteuid() int { return -1 }
-
-func isElevatedPlatform() bool { return false }
-
-func exitStatusOf(state *os.ProcessState) (int, string) {
-	if state == nil {
-		return -1, ""
-	}
-	if ws, ok := state.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
-		return -1, ws.Signal().String()
-	}
-	return state.ExitCode(), ""
-}

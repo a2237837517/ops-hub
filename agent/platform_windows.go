@@ -403,16 +403,5 @@ func updateServiceBinaryPathFor(name, exePath string) error {
 	return service.UpdateConfig(cfg)
 }
 
-// Windows 没有 euid 概念，权限探测走原生 token（不启动 PowerShell）。
+// Windows 没有 euid 概念，权限探测走 isElevatedWindows。
 func osGeteuid() int { return -1 }
-
-func isElevatedPlatform() bool {
-	return windows.GetCurrentProcessToken().IsElevated()
-}
-
-func exitStatusOf(state *os.ProcessState) (int, string) {
-	if state == nil {
-		return -1, ""
-	}
-	return state.ExitCode(), ""
-}

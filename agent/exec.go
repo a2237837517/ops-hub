@@ -24,8 +24,6 @@ type Job struct {
 	Command   string
 	Shell     string
 	Cwd       string
-	Detached  bool
-	SessionID string
 
 	mu         sync.Mutex
 	offset     int64
@@ -75,12 +73,6 @@ func (a *Agent) startExec(msg Incoming) {
 		return
 	}
 
-	// 持久会话执行：在已有 shell 进程里运行，保留 cwd / 环境变量 / shell 状态。
-	if strings.TrimSpace(msg.SessionID) != "" {
-		a.startSessionExec(msg)
-		return
-	}
-
 	spoolPath := filepath.Join(a.cfg.SpoolDir, "jobs", sanitizeID(msg.JobID)+".spool")
 	spool, err := os.OpenFile(spoolPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
@@ -89,14 +81,26 @@ func (a *Agent) startExec(msg Incoming) {
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
-	job := newJob(msg, spoolPath, spool, ctx, cancel)
+	job := &Job{
+		ID:        msg.JobID,
+		SpoolPath: spoolPath,
+		Spool:     spool,
+		Command:   msg.Command,
+		Shell:     msg.Shell,
+		Cwd:       msg.Cwd,
+		maxOutput: msg.MaxOutputBytes,
+		ctx:       ctx,
+		cancel:    cancel,
+		startedAt: time.Now(),
+		doneCh:    make(chan struct{}),
+	}
+	// maxOutput <= 0 表示不限制输出大小（hub 设 maxOutputBytesPerJob=-1 时传 0）
+	if job.maxOutput < 0 {
+		job.maxOutput = 0
+	}
 	a.putJob(job)
 
-	cmd, err := buildCommand(msg)
-	if err != nil {
-		a.failJob(job, err)
-		return
-	}
+	cmd := buildCommand(msg)
 	cmd.Dir = resolveWorkingDir(msg.Cwd)
 	configureProcess(cmd)
 	cmd.Env = buildEnv(msg.Env)
@@ -155,232 +159,60 @@ func (a *Agent) startExec(msg Incoming) {
 
 	go func() {
 		err := cmd.Wait()
-		if job.Detached {
-			// 后台任务：主进程退出后不再等后代进程关闭继承的管道句柄；
-			// 留很短的排空窗口，然后把读端关掉，避免启动脚本永远卡在 running。
-			drained := make(chan struct{})
-			go func() {
-				wg.Wait()
-				close(drained)
-			}()
-			select {
-			case <-drained:
-			case <-time.After(200 * time.Millisecond):
-				if closer, ok := stdout.(io.Closer); ok {
-					_ = closer.Close()
-				}
-				if closer, ok := stderr.(io.Closer); ok {
-					_ = closer.Close()
-				}
-				<-drained
-			}
-		} else {
-			wg.Wait()
-		}
-		exitCode, signal := 0, ""
-		if cmd.ProcessState != nil {
-			exitCode, signal = exitStatusOf(cmd.ProcessState)
-		}
-		errMsg := ""
-		if err != nil && exitCode == 0 && signal == "" {
-			exitCode = -1
-			errMsg = err.Error()
-		}
+		wg.Wait()
 		job.mu.Lock()
+		job.done = true
+		job.endedAt = time.Now().UTC().Format(time.RFC3339Nano)
+		exitCode := 0
+		if cmd.ProcessState != nil {
+			exitCode = cmd.ProcessState.ExitCode()
+		}
+		if err != nil && exitCode == 0 {
+			exitCode = -1
+			job.error = err.Error()
+		}
+		job.exitCode = exitCode
+		job.signal = ""
 		cancelled := job.cancelled
-		if job.error != "" && errMsg == "" {
-			errMsg = job.error
-		}
+		jobErr := job.error
+		endedAt := job.endedAt
 		job.mu.Unlock()
-		a.finishJob(job, exitCode, signal, cancelled, errMsg)
+		job.once.Do(func() { close(job.doneCh) })
+
+		_ = a.send(map[string]any{
+			"type":      "exec.exit",
+			"jobId":     job.ID,
+			"exitCode":  exitCode,
+			"signal":    "",
+			"cancelled": cancelled,
+			"error":     jobErr,
+			"endedAt":   endedAt,
+		})
+		_ = job.Spool.Close()
+
+		// 保留一段时间供断线重连补发，后续清理
+		go func() {
+			time.Sleep(10 * time.Minute)
+			a.deleteJob(job.ID)
+			_ = os.Remove(job.SpoolPath)
+		}()
 	}()
 }
 
-func newJob(msg Incoming, spoolPath string, spool *os.File, ctx context.Context, cancel context.CancelFunc) *Job {
-	job := &Job{
-		ID:        msg.JobID,
-		SpoolPath: spoolPath,
-		Spool:     spool,
-		Command:   msg.Command,
-		Shell:     msg.Shell,
-		Cwd:       msg.Cwd,
-		Detached:  msg.Detached,
-		SessionID: msg.SessionID,
-		maxOutput: msg.MaxOutputBytes,
-		ctx:       ctx,
-		cancel:    cancel,
-		startedAt: time.Now(),
-		doneCh:    make(chan struct{}),
-	}
-	// maxOutput <= 0 表示不限制输出大小（hub 设 maxOutputBytesPerJob=-1 时传 0）
-	if job.maxOutput < 0 {
-		job.maxOutput = 0
-	}
-	return job
-}
-
-// finishJob 负责收尾并只发一次 exec.exit，普通任务和持久会话任务共用。
-func (a *Agent) finishJob(job *Job, exitCode int, signal string, cancelled bool, jobErr string) {
-	job.mu.Lock()
-	if job.done {
-		job.mu.Unlock()
-		return
-	}
-	job.done = true
-	job.exitCode = exitCode
-	job.signal = signal
-	job.cancelled = cancelled
-	if jobErr != "" && job.error == "" {
-		job.error = jobErr
-	}
-	job.endedAt = time.Now().UTC().Format(time.RFC3339Nano)
-	jobErr = job.error
-	endedAt := job.endedAt
-	job.mu.Unlock()
-	job.once.Do(func() { close(job.doneCh) })
-
-	_ = a.send(map[string]any{
-		"type":      "exec.exit",
-		"jobId":     job.ID,
-		"exitCode":  exitCode,
-		"signal":    signal,
-		"cancelled": cancelled,
-		"error":     jobErr,
-		"endedAt":   endedAt,
-	})
-	_ = job.Spool.Close()
-
-	// 保留一段时间供断线重连补发，后续清理
-	go func() {
-		time.Sleep(10 * time.Minute)
-		a.deleteJob(job.ID)
-		_ = os.Remove(job.SpoolPath)
-	}()
-}
-
-func buildCommand(msg Incoming) (*exec.Cmd, error) {
-	shell := strings.ToLower(strings.TrimSpace(msg.Shell))
+func buildCommand(msg Incoming) *exec.Cmd {
+	shell := strings.ToLower(msg.Shell)
 	if runtime.GOOS == "windows" {
-		return buildWindowsCommand(msg, shell)
+		if shell == "powershell" || shell == "pwsh" {
+			return exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", msg.Command)
+		}
+		return exec.Command("cmd.exe", "/d", "/s", "/c", msg.Command)
 	}
-	return buildUnixCommand(msg, shell)
-}
-
-func buildWindowsCommand(msg Incoming, shell string) (*exec.Cmd, error) {
-	if shell == "" {
-		shell = "cmd"
-	}
-	if shell == "auto" {
-		caps := probeShellCaps()
-		shell = caps.Preferred
-		if shell == "" {
-			shell = "cmd"
-		}
-	}
-	switch shell {
-	case "pwsh":
-		exe, err := lookPathWindows("pwsh.exe")
-		if err != nil {
-			return nil, fmt.Errorf("客户端未找到 pwsh.exe: %w", err)
-		}
-		args := []string{"-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass"}
-		if strings.TrimSpace(msg.ScriptFile) != "" {
-			args = append(args, "-File", msg.ScriptFile)
-		} else {
-			args = append(args, "-Command", msg.Command)
-		}
-		return exec.Command(exe, args...), nil
-	case "powershell":
-		exe, err := lookPathWindows("powershell.exe")
-		if err != nil {
-			return nil, fmt.Errorf("客户端未找到 powershell.exe: %w", err)
-		}
-		args := []string{"-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass"}
-		if strings.TrimSpace(msg.ScriptFile) != "" {
-			args = append(args, "-File", msg.ScriptFile)
-		} else {
-			args = append(args, "-Command", msg.Command)
-		}
-		return exec.Command(exe, args...), nil
-	case "cmd":
-		exe, err := lookPathWindows("cmd.exe")
-		if err != nil {
-			return nil, fmt.Errorf("客户端未找到 cmd.exe: %w", err)
-		}
-		command := msg.Command
-		if strings.TrimSpace(msg.ScriptFile) != "" {
-			command = `"` + msg.ScriptFile + `"`
-		}
-		return exec.Command(exe, "/d", "/s", "/c", command), nil
-	default:
-		return nil, fmt.Errorf("不支持的 shell: %s", msg.Shell)
-	}
-}
-
-func lookPathWindows(name string) (string, error) {
-	if p, err := exec.LookPath(name); err == nil {
-		return p, nil
-	}
-	if !strings.HasSuffix(strings.ToLower(name), ".exe") {
-		if p, err := exec.LookPath(name + ".exe"); err == nil {
-			return p, nil
-		}
-	}
-	return "", exec.ErrNotFound
-}
-
-func buildUnixCommand(msg Incoming, shell string) (*exec.Cmd, error) {
-	if shell == "" {
-		shell = "bash"
-	}
-	if shell == "auto" {
-		caps := probeShellCaps()
-		shell = caps.Preferred
-		if shell == "" {
-			shell = "bash"
-		}
-	}
-	exe := ""
-	switch shell {
-	case "bash":
-		if p, err := exec.LookPath("bash"); err == nil {
-			exe = p
-		} else {
-			exe = "/bin/bash"
-		}
-	case "sh":
-		if p, err := exec.LookPath("sh"); err == nil {
-			exe = p
-		} else {
-			exe = "/bin/sh"
-		}
-	case "zsh":
-		p, err := exec.LookPath("zsh")
-		if err != nil {
-			return nil, fmt.Errorf("客户端未找到 zsh: %w", err)
-		}
-		exe = p
-	case "pwsh", "powershell":
-		p, err := exec.LookPath("pwsh")
-		if err != nil {
-			return nil, fmt.Errorf("客户端未找到 pwsh: %w", err)
-		}
-		args := []string{"-NoLogo", "-NoProfile", "-NonInteractive"}
-		if strings.TrimSpace(msg.ScriptFile) != "" {
-			args = append(args, "-File", msg.ScriptFile)
-		} else {
-			args = append(args, "-Command", msg.Command)
-		}
-		return exec.Command(p, args...), nil
-	default:
-		return nil, fmt.Errorf("不支持的 shell: %s", msg.Shell)
-	}
-	if strings.TrimSpace(msg.ScriptFile) != "" {
-		return exec.Command(exe, msg.ScriptFile), nil
+	if shell == "sh" {
+		return exec.Command("/bin/sh", "-c", msg.Command)
 	}
 	// 不用 -l：服务用户可能没有可读的 ~/.bash_profile，login shell 会产生
 	// “/root/.bash_profile: 权限不够”之类的噪音。需要登录环境时显式传 shell/cwd。
-	return exec.Command(exe, "-c", msg.Command), nil
+	return exec.Command("/bin/bash", "-c", msg.Command)
 }
 
 func buildEnv(extra map[string]string) []string {
@@ -426,7 +258,7 @@ func resolveWorkingDir(cwd string) string {
 
 func (a *Agent) pump(job *Job, stream string, r io.Reader) {
 	reader := newDecodedReader(r, "auto")
-	buf := make([]byte, 256*1024)
+	buf := make([]byte, 32*1024)
 	for {
 		n, err := reader.Read(buf)
 		if n > 0 {
@@ -487,10 +319,6 @@ func (j *Job) writeFrameLocked(stream string, data []byte) {
 
 func (a *Agent) failJob(job *Job, err error) {
 	job.mu.Lock()
-	if job.done {
-		job.mu.Unlock()
-		return
-	}
 	job.done = true
 	job.error = err.Error()
 	job.exitCode = -1
@@ -516,14 +344,8 @@ func (a *Agent) cancelJob(jobID string) {
 		return
 	}
 	job.cancelled = true
-	sessionID := job.SessionID
 	job.mu.Unlock()
 	job.cancel()
-	if sessionID != "" {
-		a.cancelSession(sessionID, "cancelled")
-		a.log.Infof("job %s cancelled (session %s)", jobID, sessionID)
-		return
-	}
 	job.mu.Lock()
 	pid := 0
 	if job.cmd != nil && job.cmd.Process != nil {
@@ -579,7 +401,6 @@ func (a *Agent) resumeJob(jobID string, offset int64) {
 	job.mu.Lock()
 	done := job.done
 	exitCode := job.exitCode
-	signal := job.signal
 	endedAt := job.endedAt
 	jobErr := job.error
 	cancelled := job.cancelled
@@ -589,7 +410,6 @@ func (a *Agent) resumeJob(jobID string, offset int64) {
 			"type":      "exec.exit",
 			"jobId":     jobID,
 			"exitCode":  exitCode,
-			"signal":    signal,
 			"cancelled": cancelled,
 			"error":     jobErr,
 			"endedAt":   endedAt,
