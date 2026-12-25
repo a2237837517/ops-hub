@@ -7,6 +7,7 @@ import http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { WebSocketServer, WebSocket } from 'ws';
 import { createAccountsServer } from '../server.js';
 import { verifyCompactToken } from '../security.js';
 
@@ -719,10 +720,11 @@ test('user-bound agent package embeds signed owner config and downloads privatel
 
   const started = await startApp(t, {
     core: {
-      agentUrl: 'wss://example.test/agent',
-      opsUiUrl: 'https://example.test/ops/',
+      agentUrl: 'wss://mcp.real.test/agent',
+      opsUiUrl: 'https://mcp.real.test/ops/',
       downloadsUrl: `http://127.0.0.1:${sourcePort}/downloads/`,
       packageSourceDir: '',
+      publicBaseUrl: 'https://accounts.example.com/accounts/',
     },
   });
   const { base } = started;
@@ -745,13 +747,14 @@ test('user-bound agent package embeds signed owner config and downloads privatel
   assert.match(linuxPkg.filename, /ops-agent-linux-amd64-configured\.tar\.gz$/);
   assert.match(linuxPkg.downloadPath, /^api\/downloads\/private\/[A-Za-z0-9_-]+\//);
   assert.equal(linuxPkg.ownerId, user.user.id);
+  assert.ok(!JSON.stringify(linuxRes.data).includes('mcp.real.test'), 'public package response must not expose upstream core domain');
   const linuxDl = await fetch(`${base}/${linuxPkg.downloadPath}`);
   assert.equal(linuxDl.status, 200);
   assert.match(linuxDl.headers.get('content-disposition') || '', /attachment/);
   const linuxFile = path.join(tmpDir, linuxPkg.filename);
   fs.writeFileSync(linuxFile, Buffer.from(await linuxDl.arrayBuffer()));
   const linuxConfig = JSON.parse(execFileSync('tar', ['-xOzf', linuxFile, 'ops-agent-linux-amd64/config.json'], { encoding: 'utf8' }));
-  assert.equal(linuxConfig.server, 'wss://example.test/agent');
+  assert.equal(linuxConfig.server, 'wss://accounts.example.com/accounts/agent');
   assert.equal(linuxConfig.name, 'installer');
   assert.deepEqual(linuxConfig.tags, ['user:installer']);
   const linuxClaims = verifyCompactToken(linuxConfig.enrollmentToken, started.app.keys.publicKey);
@@ -787,4 +790,159 @@ test('user-bound agent package embeds signed owner config and downloads privatel
   assert.equal(bad.status, 404);
   const loggedOut = await call(base, '/api/agent-package', { method: 'POST', body: { os: 'linux', arch: 'amd64' } });
   assert.equal(loggedOut.status, 401);
+});
+
+
+test('public URLs hide upstream core domain and /accounts proxies ops HTTP, downloads and agent WebSocket', async (t) => {
+  const upstreamHost = 'mcp.upstream.internal';
+  const downloadsRoot = path.resolve(import.meta.dirname, '../../../../public/downloads');
+  const seenHosts = [];
+  const upstream = http.createServer((req, res) => {
+    let raw = '';
+    req.on('data', (c) => { raw += c; });
+    req.on('end', () => {
+      seenHosts.push({ url: req.url, host: req.headers.host, method: req.method });
+      if (req.url === '/ops/') {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end('<html><body>ops-ui</body></html>');
+        return;
+      }
+      if (req.url === '/ops/api/health') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ success: true, host: req.headers.host, proto: req.headers['x-forwarded-proto'] }));
+        return;
+      }
+      if (req.url === '/ops/api/echo' && req.method === 'POST') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ success: true, body: JSON.parse(raw || '{}') }));
+        return;
+      }
+      if (req.url === '/downloads/ops-agent-linux-amd64.tar.gz') {
+        res.writeHead(200, { 'Content-Type': 'application/gzip' });
+        res.end(Buffer.from([0x1f, 0x8b, 0x08, 0x00]));
+        return;
+      }
+      res.statusCode = 404;
+      res.end('not found');
+    });
+  });
+  const wss = new WebSocketServer({ noServer: true });
+  upstream.on('upgrade', (req, socket, head) => {
+    seenHosts.push({ url: req.url, host: req.headers.host, method: 'UPGRADE' });
+    if (req.url !== '/agent') {
+      socket.destroy();
+      return;
+    }
+    wss.handleUpgrade(req, socket, head, (ws) => wss.emit('connection', ws, req));
+  });
+  wss.on('connection', (ws) => {
+    ws.on('message', (message) => ws.send(`echo:${message.toString()}`));
+  });
+  await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+  const upstreamPort = upstream.address().port;
+  t.after(async () => {
+    for (const client of wss.clients) client.terminate();
+    wss.close();
+    upstream.closeAllConnections?.();
+    await new Promise((resolve) => upstream.close(() => resolve()));
+  });
+
+  const started = await startApp(t, {
+    core: {
+      agentUrl: `ws://${upstreamHost}:${upstreamPort}/agent`,
+      opsUiUrl: `http://${upstreamHost}:${upstreamPort}/ops/`,
+      downloadsUrl: `http://${upstreamHost}:${upstreamPort}/downloads/`,
+      packageSourceDir: downloadsRoot,
+      publicBaseUrl: '',
+    },
+    mcpGateway: {
+      enabled: true,
+      upstreamScheme: 'https',
+      upstreamDomain: upstreamHost,
+      upstreamIp: '127.0.0.1',
+      upstreamPort,
+      upstreamPath: '/mcp',
+      publicUrl: 'https://accounts.example.com/accounts/mcp',
+      keyTtlSec: 0,
+    },
+  });
+  const { app, base } = started;
+  const adminToken = await loginAdmin(base);
+  const user = await createAndLoginUser(base, adminToken, 'hidden');
+
+  const plans = await call(base, '/api/plans');
+  assert.equal(plans.status, 200);
+  assert.equal(plans.data.core.agentUrl, 'wss://accounts.example.com/accounts/agent');
+  assert.equal(plans.data.core.opsUiUrl, 'https://accounts.example.com/accounts/ops/');
+  assert.equal(plans.data.core.downloadsUrl, 'https://accounts.example.com/accounts/downloads/');
+  assert.ok(!JSON.stringify(plans.data).includes(upstreamHost));
+  assert.ok(!JSON.stringify(plans.data).includes('127.0.0.1'));
+
+  const catalog = await call(base, '/api/catalog');
+  assert.ok(!JSON.stringify(catalog.data).includes(upstreamHost));
+
+  const me = await call(base, '/api/me', { token: user.token });
+  assert.equal(me.data.core.agentUrl, 'wss://accounts.example.com/accounts/agent');
+  assert.ok(!JSON.stringify(me.data).includes(upstreamHost));
+
+  const tokenRes = await call(base, '/api/token', { method: 'POST', token: user.token, body: {} });
+  assert.equal(tokenRes.status, 200);
+  assert.equal(tokenRes.data.opsUiUrl, 'https://accounts.example.com/accounts/ops/');
+  assert.match(tokenRes.data.launchUrl, /^https:\/\/www\.atsa\.cc\/accounts\/ops\/\?token=/);
+  assert.ok(!JSON.stringify(tokenRes.data).includes(upstreamHost));
+
+  const enroll = await call(base, '/api/enrollment-token', { method: 'POST', token: user.token, body: {} });
+  assert.equal(enroll.status, 200);
+  assert.equal(enroll.data.agentUrl, 'wss://accounts.example.com/accounts/agent');
+  assert.equal(enroll.data.downloadsUrl, 'https://accounts.example.com/accounts/downloads/');
+  assert.equal(enroll.data.agentConfig.server, 'wss://accounts.example.com/accounts/agent');
+  assert.ok(!JSON.stringify(enroll.data).includes(upstreamHost));
+
+  const pkg = await call(base, '/api/agent-package', {
+    method: 'POST',
+    token: user.token,
+    body: { os: 'linux', arch: 'amd64' },
+  });
+  assert.equal(pkg.status, 200, JSON.stringify(pkg.data));
+  assert.ok(!JSON.stringify(pkg.data).includes(upstreamHost));
+
+  // HTTP proxy: /accounts/ops and /accounts/downloads hit upstream with real Host header
+  const opsPage = await fetch(`${base}/ops/`);
+  assert.equal(opsPage.status, 200);
+  assert.match(await opsPage.text(), /ops-ui/);
+  const health = await fetch(`${base}/ops/api/health`);
+  const healthJson = await health.json();
+  assert.equal(healthJson.host, `${upstreamHost}:${upstreamPort}`);
+  assert.equal(healthJson.proto, 'http');
+  const echo = await fetch(`${base}/ops/api/echo`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ hello: 'world' }),
+  });
+  assert.deepEqual((await echo.json()).body, { hello: 'world' });
+  const dl = await fetch(`${base}/downloads/ops-agent-linux-amd64.tar.gz`);
+  assert.equal(dl.status, 200);
+  assert.equal((await dl.arrayBuffer()).byteLength, 4);
+  assert.ok(seenHosts.some((item) => item.url === '/ops/' && item.host === `${upstreamHost}:${upstreamPort}`));
+  assert.ok(seenHosts.some((item) => item.url === '/downloads/ops-agent-linux-amd64.tar.gz' && item.host === `${upstreamHost}:${upstreamPort}`));
+
+  // WebSocket proxy: /agent reaches upstream with real Host and echoes frames
+  const wsPort = app.server.address().port;
+  const ws = new WebSocket(`ws://127.0.0.1:${wsPort}/agent`);
+  await new Promise((resolve, reject) => {
+    ws.once('open', resolve);
+    ws.once('error', reject);
+  });
+  ws.send('ping');
+  const reply = await new Promise((resolve, reject) => {
+    ws.once('message', (data) => resolve(data.toString()));
+    ws.once('error', reject);
+  });
+  assert.equal(reply, 'echo:ping');
+  ws.close();
+  await new Promise((resolve) => ws.once('close', resolve));
+  const upgradeSeen = seenHosts.find((item) => item.method === 'UPGRADE');
+  assert.ok(upgradeSeen);
+  assert.equal(upgradeSeen.url, '/agent');
+  assert.equal(upgradeSeen.host, `${upstreamHost}:${upstreamPort}`);
 });

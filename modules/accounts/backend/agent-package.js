@@ -103,7 +103,7 @@ with tempfile.TemporaryDirectory() as work:
                 t.add(root, arcname=os.path.basename(root))
 `;
 
-export async function createUserAgentPackage(config, { user, issued, os, arch, logger } = {}) {
+export async function createUserAgentPackage(config, { user, issued, os, arch, agentUrl, logger } = {}) {
   const target = targetFor(os, arch);
   const source = await sourcePackageFile(config, target, logger);
   const token = crypto.randomBytes(18).toString('base64url');
@@ -116,7 +116,7 @@ export async function createUserAgentPackage(config, { user, issued, os, arch, l
   try {
     fs.mkdirSync(outDir, { recursive: true });
     const agentConfig = {
-      server: config.core?.agentUrl || '',
+      server: agentUrl || config.core?.agentUrl || '',
       enrollmentToken: issued.token,
       agentToken: '',
       clientId: '',

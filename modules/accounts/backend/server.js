@@ -1,6 +1,7 @@
 import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
+import tls from 'node:tls';
 import fs from 'node:fs';
 import path from 'node:path';
 import { CATALOG, DURATIONS } from './catalog.js';
@@ -10,6 +11,7 @@ import { loadOrCreateKeys } from './security.js';
 import { sendMail, isEmailConfigured } from './mailer.js';
 import { isWechatPayConfigured } from './wechat-pay.js';
 import { createUserAgentPackage, privateAgentPackageFile } from './agent-package.js';
+import { resolvePublicUrls } from './public-urls.js';
 
 const COOKIE_NAME = 'ops_accounts_session';
 const MIME = {
@@ -194,7 +196,205 @@ export function createAccountsServer({ config, logger = console }) {
     return auth;
   }
 
-  function mePayload(user) {
+  function publicUrls(req) {
+    return resolvePublicUrls(config, service, req);
+  }
+
+  function coreUpstreamFor(configUrl) {
+    let u;
+    try {
+      u = new URL(String(configUrl || ''));
+    } catch {
+      return null;
+    }
+    const rawProtocol = u.protocol;
+    const scheme = rawProtocol === 'http:' || rawProtocol === 'ws:' ? 'http' : 'https';
+    const hostname = u.hostname;
+    const port = Number(u.port) || (scheme === 'http' ? 80 : 443);
+    const mg = service.getMcpGatewaySettings();
+    const lookupIp = mg.upstreamDomain && mg.upstreamIp && net.isIP(mg.upstreamIp) && mg.upstreamDomain === hostname
+      ? mg.upstreamIp
+      : '';
+    return {
+      scheme,
+      hostname,
+      port,
+      hostHeader: u.host,
+      basePath: u.pathname.replace(/\/+$/, ''),
+      upstreamPath: `${u.pathname || '/'}${u.search || ''}`,
+      lookupIp,
+    };
+  }
+
+  async function proxyCoreHttp(req, res, url, prefix, configUrl) {
+    const target = coreUpstreamFor(configUrl);
+    if (!target) {
+      sendJson(res, 502, { success: false, message: '核心服务代理未配置' });
+      return;
+    }
+    let suffix = url.pathname.startsWith(prefix) ? url.pathname.slice(prefix.length) : url.pathname;
+    if (!suffix.startsWith('/')) suffix = `/${suffix}`;
+    const upstreamPath = `${target.basePath}${suffix}${url.search || ''}`;
+    const headers = {};
+    for (const [key, value] of Object.entries(req.headers)) {
+      const lower = key.toLowerCase();
+      if (['host', 'connection', 'keep-alive', 'transfer-encoding', 'upgrade', 'proxy-connection'].includes(lower)) continue;
+      if (value !== undefined) headers[key] = value;
+    }
+    const rawIp = String(req.headers['x-real-ip'] || req.headers['x-forwarded-for'] || req.socket?.remoteAddress || '').split(',')[0].trim();
+    headers.host = target.hostHeader;
+    headers['x-real-ip'] = rawIp;
+    headers['x-forwarded-for'] = rawIp;
+    headers['x-forwarded-proto'] = String(req.headers['x-forwarded-proto'] || (config.cookieSecure ? 'https' : 'http')).split(',')[0].trim();
+    const lib = target.scheme === 'http' ? http : https;
+    const options = {
+      protocol: `${target.scheme}:`,
+      hostname: target.hostname,
+      port: target.port,
+      path: upstreamPath,
+      method: req.method,
+      headers,
+      agent: target.scheme === 'http' ? upstreamHttpAgent : upstreamHttpsAgent,
+    };
+    if (target.lookupIp) options.lookup = makeIpLookup(target.lookupIp);
+    await new Promise((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        resolve();
+      };
+      let upstreamReq;
+      try {
+        upstreamReq = lib.request(options, (upstreamRes) => {
+          const outHeaders = {};
+          for (const [key, value] of Object.entries(upstreamRes.headers || {})) {
+            const lower = key.toLowerCase();
+            if (['connection', 'keep-alive', 'transfer-encoding', 'upgrade', 'proxy-authenticate', 'proxy-authorization', 'te', 'trailer'].includes(lower)) continue;
+            outHeaders[key] = value;
+          }
+          if (outHeaders.location) {
+            try {
+              const loc = new URL(outHeaders.location, `${target.scheme}://${target.hostHeader}`);
+              if (loc.host === target.hostHeader && loc.pathname.startsWith(target.basePath || '/')) {
+                const rel = loc.pathname.slice((target.basePath || '').length).replace(/^\/+/, '');
+                const publicBase = publicUrls(req).base;
+                if (publicBase) outHeaders.location = new URL(`${rel}${loc.search}${loc.hash}`, publicBase).toString();
+              }
+            } catch {
+              // ignore rewrite errors
+            }
+          }
+          res.statusCode = upstreamRes.statusCode || 502;
+          for (const [key, value] of Object.entries(outHeaders)) {
+            if (value !== undefined) res.setHeader(key, value);
+          }
+          upstreamRes.on('error', () => {
+            if (!res.writableEnded) res.destroy();
+            finish();
+          });
+          res.once('close', finish);
+          res.once('finish', finish);
+          upstreamRes.pipe(res);
+        });
+      } catch {
+        if (!res.headersSent) sendJson(res, 502, { success: false, message: '核心服务暂不可用' });
+        finish();
+        return;
+      }
+      upstreamReq.setTimeout(120000, () => upstreamReq.destroy(new Error('upstream timeout')));
+      upstreamReq.on('error', () => {
+        if (!res.headersSent) sendJson(res, 502, { success: false, message: '核心服务暂不可用' });
+        else if (!res.writableEnded) res.destroy();
+        finish();
+      });
+      req.on('aborted', () => upstreamReq.destroy());
+      res.once('close', () => {
+        if (!res.writableEnded) upstreamReq.destroy();
+      });
+      req.pipe(upstreamReq);
+    });
+  }
+
+  function proxyAgentUpgrade(req, socket, head) {
+    const target = coreUpstreamFor(config.core?.agentUrl);
+    if (!target) {
+      socket.destroy();
+      return;
+    }
+    const isTls = target.scheme === 'https';
+    const clientIp = String(req.headers['x-real-ip'] || req.headers['x-forwarded-for'] || req.socket?.remoteAddress || '').split(',')[0].trim();
+    const headerLines = [];
+    for (let i = 0; i < req.rawHeaders.length; i += 2) {
+      const name = req.rawHeaders[i];
+      const value = req.rawHeaders[i + 1];
+      const lower = String(name).toLowerCase();
+      if (['host', 'x-real-ip', 'x-forwarded-for', 'x-forwarded-proto'].includes(lower)) continue;
+      headerLines.push(`${name}: ${value}`);
+    }
+    const requestText = [
+      `GET ${target.upstreamPath} HTTP/1.1`,
+      ...headerLines,
+      `Host: ${target.hostHeader}`,
+      `X-Real-IP: ${clientIp}`,
+      `X-Forwarded-For: ${clientIp}`,
+      'X-Forwarded-Proto: https',
+      '',
+      '',
+    ].join('\r\n');
+
+    let responded = false;
+    let upstreamSocket;
+    const fail = () => {
+      if (!responded && socket.writable && !socket.destroyed) {
+        try {
+          socket.write('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
+        } catch {
+          // ignore
+        }
+      }
+      socket.destroy();
+      upstreamSocket?.destroy();
+    };
+    const connectOptions = { host: target.hostname, port: target.port };
+    if (target.lookupIp) connectOptions.lookup = makeIpLookup(target.lookupIp);
+    if (isTls) {
+      connectOptions.servername = target.hostname;
+      connectOptions.rejectUnauthorized = true;
+      upstreamSocket = tls.connect(connectOptions);
+    } else {
+      upstreamSocket = net.connect(connectOptions);
+    }
+    const connectTimer = setTimeout(fail, 15000);
+    connectTimer.unref?.();
+    upstreamSocket.once('connect', () => {
+      clearTimeout(connectTimer);
+      upstreamSocket.setNoDelay(true);
+      socket.setNoDelay(true);
+      upstreamSocket.once('data', () => {
+        responded = true;
+      });
+      upstreamSocket.on('error', fail);
+      socket.on('error', () => upstreamSocket.destroy());
+      socket.on('close', () => upstreamSocket.destroy());
+      upstreamSocket.on('close', () => {
+        if (!responded) fail();
+        else socket.destroy();
+      });
+      try {
+        upstreamSocket.write(requestText);
+        if (head && head.length) upstreamSocket.write(head);
+        socket.pipe(upstreamSocket);
+        upstreamSocket.pipe(socket);
+      } catch {
+        fail();
+      }
+    });
+    upstreamSocket.once('error', fail);
+  }
+
+  function mePayload(user, req) {
+    const pub = publicUrls(req);
     return {
       success: true,
       user: service.publicUser(user),
@@ -206,9 +406,9 @@ export function createAccountsServer({ config, logger = console }) {
         enrollmentTtlSec: Number(store.state.settings.enrollmentTtlSec),
       },
       core: {
-        agentUrl: config.core.agentUrl,
-        opsUiUrl: config.core.opsUiUrl,
-        downloadsUrl: config.core.downloadsUrl,
+        agentUrl: pub.agentUrl,
+        opsUiUrl: pub.opsUiUrl,
+        downloadsUrl: pub.downloadsUrl,
       },
       authConfig: service.getPublicAuthConfig(),
       mcpGatewayUrl: service.getMcpGatewaySettings().publicUrl,
@@ -234,21 +434,26 @@ export function createAccountsServer({ config, logger = console }) {
     audience: config.auth.audience,
   }));
 
-  route('GET', /^\/api\/catalog$/, async () => ({
+  const publicCorePayload = (req) => {
+    const pub = publicUrls(req);
+    return { agentUrl: pub.agentUrl, opsUiUrl: pub.opsUiUrl, downloadsUrl: pub.downloadsUrl };
+  };
+
+  route('GET', /^\/api\/catalog$/, async (req) => ({
     success: true,
     capabilities: CATALOG,
     durations: DURATIONS,
-    core: config.core,
+    core: publicCorePayload(req),
     settings: { trialDays: Number(store.state.settings.trialDays), trialPlanId: store.state.settings.trialPlanId },
     payment: { wechatPayConfigured: isWechatPayConfigured(store.state.settings.wechatPay) },
   }));
 
-  route('GET', /^\/api\/plans$/, async () => ({
+  route('GET', /^\/api\/plans$/, async (req) => ({
     success: true,
     plans: service.publicPlans(),
     capabilities: CATALOG,
     durations: DURATIONS,
-    core: config.core,
+    core: publicCorePayload(req),
     settings: { trialDays: Number(store.state.settings.trialDays), trialPlanId: store.state.settings.trialPlanId },
     payment: { wechatPayConfigured: isWechatPayConfigured(store.state.settings.wechatPay) },
   }));
@@ -326,7 +531,7 @@ export function createAccountsServer({ config, logger = console }) {
   route('GET', /^\/api\/me$/, async (req, res) => {
     const auth = requireAuth(req, res);
     if (!auth) return { handled: true };
-    return mePayload(auth.user);
+    return mePayload(auth.user, req);
   });
 
   route('POST', /^\/api\/auth\/change-password$/, async (req, res) => {
@@ -344,15 +549,16 @@ export function createAccountsServer({ config, logger = console }) {
     const auth = requireAuth(req, res);
     if (!auth) return { handled: true };
     const issued = service.issueCapabilityToken(auth.user);
+    const opsUiUrl = publicUrls(req).opsUiUrl;
     let launchUrl = '';
     try {
-      const u = new URL(config.core.opsUiUrl);
+      const u = new URL(opsUiUrl);
       u.searchParams.set('token', issued.token);
       launchUrl = u.toString();
     } catch {
-      launchUrl = `${config.core.opsUiUrl}?token=${encodeURIComponent(issued.token)}`;
+      launchUrl = `${opsUiUrl}?token=${encodeURIComponent(issued.token)}`;
     }
-    return { success: true, ...issued, opsUiUrl: config.core.opsUiUrl, launchUrl };
+    return { success: true, ...issued, opsUiUrl, launchUrl };
   });
 
   route('POST', /^\/api\/agent-package$/, async (req, res) => {
@@ -365,6 +571,7 @@ export function createAccountsServer({ config, logger = console }) {
       issued,
       os: body.os,
       arch: body.arch,
+      agentUrl: publicUrls(req).agentUrl,
       logger,
     });
     store.audit('agent_package.create', {
@@ -403,13 +610,14 @@ export function createAccountsServer({ config, logger = console }) {
     const auth = requireAuth(req, res);
     if (!auth) return { handled: true };
     const issued = service.issueEnrollmentToken(auth.user);
+    const pub = publicUrls(req);
     return {
       success: true,
       ...issued,
-      agentUrl: config.core.agentUrl,
-      downloadsUrl: config.core.downloadsUrl,
+      agentUrl: pub.agentUrl,
+      downloadsUrl: pub.downloadsUrl,
       agentConfig: {
-        server: config.core.agentUrl,
+        server: pub.agentUrl,
         enrollmentToken: issued.token,
         name: auth.user.username,
         tags: [`user:${auth.user.username}`],
@@ -894,6 +1102,30 @@ export function createAccountsServer({ config, logger = console }) {
       await handleMcpGateway(req, res, url);
       return;
     }
+    if (pathname === '/ops') {
+      res.statusCode = 302;
+      res.setHeader('Location', publicUrls(req).opsUiUrl || './ops/');
+      res.end();
+      return;
+    }
+    if (pathname === '/downloads') {
+      res.statusCode = 302;
+      res.setHeader('Location', publicUrls(req).downloadsUrl || './downloads/');
+      res.end();
+      return;
+    }
+    if (pathname.startsWith('/ops/')) {
+      await proxyCoreHttp(req, res, url, '/ops', config.core.opsUiUrl);
+      return;
+    }
+    if (pathname.startsWith('/downloads/')) {
+      await proxyCoreHttp(req, res, url, '/downloads', config.core.downloadsUrl);
+      return;
+    }
+    if (pathname === '/agent') {
+      sendJson(res, 426, { success: false, message: '需要 WebSocket 升级连接' });
+      return;
+    }
     if (pathname !== '/health' && !pathname.startsWith('/api/')) {
       serveStatic(req, res, pathname);
       return;
@@ -939,6 +1171,20 @@ export function createAccountsServer({ config, logger = console }) {
       logger?.error?.('accounts unhandled', error);
       sendJson(res, 500, { success: false, message: '服务器错误' });
     });
+  });
+  server.on('upgrade', (req, socket, head) => {
+    let pathname = '';
+    try {
+      pathname = new URL(req.url, 'http://localhost').pathname;
+    } catch {
+      socket.destroy();
+      return;
+    }
+    if (pathname !== '/agent') {
+      socket.destroy();
+      return;
+    }
+    proxyAgentUpgrade(req, socket, head);
   });
 
   return {

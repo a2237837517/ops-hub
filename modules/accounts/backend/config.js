@@ -63,10 +63,15 @@ const DEFAULTS = {
     planId: 'basic',
   },
   core: {
+    // 真实上游地址仅服务端使用；客户侧统一通过 publicBaseUrl 派生的 /accounts 入口访问
     agentUrl: 'wss://mcp.example.com/agent',
     opsUiUrl: 'https://mcp.example.com/ops/',
     downloadsUrl: 'https://mcp.example.com/downloads/',
     packageSourceDir: '',
+    publicBaseUrl: '',
+    publicAgentUrl: '',
+    publicOpsUiUrl: '',
+    publicDownloadsUrl: '',
   },
   bootstrapAdmin: {
     username: 'admin',
