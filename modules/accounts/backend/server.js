@@ -692,7 +692,15 @@ export function createAccountsServer({ config, logger = console }) {
     if (!checkLoginRate(ip, body.username)) {
       return { status: 429, body: { success: false, message: '登录尝试过于频繁，请稍后再试', code: 'RATE_LIMITED' } };
     }
-    const user = service.authenticate(body.username, body.password);
+    let user;
+    try {
+      user = service.authenticate(body.username, body.password);
+    } catch (error) {
+      if (error.code === 'USER_DISABLED') {
+        store.audit('auth.login.blocked', { username: String(body.username || '').slice(0, 80), reason: 'USER_DISABLED', ip });
+      }
+      throw error;
+    }
     if (!user) {
       store.audit('auth.login.failed', { username: String(body.username || '').slice(0, 80), ip });
       return { status: 401, body: { success: false, message: '用户名或密码错误', code: 'INVALID_CREDENTIALS' } };

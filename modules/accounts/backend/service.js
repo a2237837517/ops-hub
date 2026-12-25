@@ -448,8 +448,10 @@ export class AccountsService {
     const text = String(identifier || '').trim();
     const user = this.findUserByUsername(text) || this.findUserByEmail(text);
     if (!user) return null;
-    if (user.status !== 'active') return null;
     if (!verifyPassword(password, user.passwordHash)) return null;
+    if (user.status !== 'active') {
+      throw apiError(403, '账号已被封禁，请联系管理员', 'USER_DISABLED');
+    }
     return user;
   }
 
@@ -842,7 +844,9 @@ export class AccountsService {
       throw apiError(401, 'MCP Key 已过期', 'MCP_KEY_EXPIRED');
     }
     const user = this.getUser(record.userId);
-    if (!user || user.status !== 'active') throw apiError(403, '用户不可用', 'USER_DISABLED');
+    if (!user || user.status !== 'active') {
+      throw apiError(403, '账号已被封禁，无法使用 MCP，请联系管理员', 'USER_DISABLED');
+    }
     const ent = this.entitlementFor(user, now);
     if (ent.kind === 'expired' || !this.hasCapabilityInEntitlement(ent, 'mcp.invoke', now)) {
       throw apiError(403, '当前订阅未开通 MCP 接口或已过期', 'SUBSCRIPTION_REQUIRED');

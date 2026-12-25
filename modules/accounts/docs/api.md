@@ -179,7 +179,7 @@
 }
 ```
 
-错误：`401 INVALID_CREDENTIALS`、`429 RATE_LIMITED`；禁用用户与密码错误统一按认证失败处理。
+错误：`401 INVALID_CREDENTIALS`、`403 USER_DISABLED`（密码正确但账号已被封禁/禁用）、`429 RATE_LIMITED`；密码错误时仍统一返回 `401 INVALID_CREDENTIALS`。
 
 ### 2.7 `POST /api/auth/send-register-code`
 
@@ -710,6 +710,7 @@
   - 普通用户的 MCP 工具列表在核心侧按能力过滤，管理工具隐藏，客户端/任务按 `ownerId` 隔离；
 - 不向客户端返回真实 MCP 域名/IP；
 - 无效/撤销/过期 Key 返回 `401`，无权限返回 `403`，未配置/未启用返回 `503`，方法不支持 `405`。
+- 账号被封禁/禁用后，已有 MCP Key 每次请求都会返回 `403 USER_DISABLED`（`账号已被封禁，无法使用 MCP，请联系管理员`），不会转发到核心。
 
 ### 5.2 Agent WebSocket 网关 `/accounts/agent`
 

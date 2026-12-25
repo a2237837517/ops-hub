@@ -833,6 +833,42 @@ test('MCP gateway proxies with hidden upstream domain/IP and user capability tok
   assert.equal(expiredRes.data.code, 'MCP_KEY_EXPIRED');
 });
 
+test('disabled user cannot use existing MCP key and gets clear message', async (t) => {
+  const { base, app } = await startApp(t);
+  const adminToken = await loginAdmin(base);
+  const user = await createAndLoginUser(base, adminToken, 'bannedmcp');
+  const keyRes = await call(base, '/api/mcp-keys', { method: 'POST', token: user.token, body: {} });
+  assert.equal(keyRes.status, 200);
+  const key = keyRes.data.key;
+  const disabled = await call(base, `/api/admin/users/${user.user.id}`, {
+    method: 'PATCH',
+    token: adminToken,
+    body: { status: 'disabled' },
+  });
+  assert.equal(disabled.status, 200);
+  assert.equal(app.store.state.mcpKeys[keyRes.data.record.id].revokedAt, null);
+
+  const loginBlocked = await call(base, '/api/auth/login', {
+    method: 'POST',
+    body: { username: 'bannedmcp', password: 'UserPass123!' },
+  });
+  assert.equal(loginBlocked.status, 403);
+  assert.equal(loginBlocked.data.code, 'USER_DISABLED');
+  assert.match(loginBlocked.data.message, /封禁/);
+
+  const blocked = await call(base, '/mcp', {
+    method: 'POST',
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
+    headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
+  });
+  assert.equal(blocked.status, 403);
+  assert.equal(blocked.data.code, 'USER_DISABLED');
+  assert.match(blocked.data.message, /封禁/);
+  assert.match(blocked.data.message, /MCP/);
+  const audit = await call(base, '/api/admin/audit?limit=50', { token: adminToken });
+  assert.ok(audit.data.audit.some((row) => row.action === 'auth.login.blocked' && row.reason === 'USER_DISABLED'));
+});
+
 test('MCP gateway disabled responds 503', async (t) => {
   const { base } = await startApp(t);
   const res = await call(base, '/mcp', { method: 'POST', body: '{}', headers: { Authorization: 'Bearer whatever' } });

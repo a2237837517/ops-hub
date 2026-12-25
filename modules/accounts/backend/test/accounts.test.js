@@ -224,7 +224,12 @@ test('accounts module: disabled user, password reset and plan editing', async (t
   });
   assert.equal(patch.status, 200);
   const blocked = await call(base, '/api/auth/login', { method: 'POST', body: { username: 'bob', password: 'BobPass123!' } });
-  assert.equal(blocked.status, 401);
+  assert.equal(blocked.status, 403);
+  assert.equal(blocked.data.code, 'USER_DISABLED');
+  assert.match(blocked.data.message, /封禁/);
+  const blockedWrongPassword = await call(base, '/api/auth/login', { method: 'POST', body: { username: 'bob', password: 'WrongPass123!' } });
+  assert.equal(blockedWrongPassword.status, 401);
+  assert.equal(blockedWrongPassword.data.code, 'INVALID_CREDENTIALS');
 
   await call(base, `/api/admin/users/${bobId}`, { method: 'PATCH', token: adminToken, body: { status: 'active' } });
   const reset = await call(base, `/api/admin/users/${bobId}/reset-password`, {
