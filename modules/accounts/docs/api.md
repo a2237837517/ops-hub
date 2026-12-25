@@ -768,7 +768,7 @@
 
 **随机尾数订单**
 
-- 管理后台「系统设置 → 微信打赏码收款」上传收款码并启用后，`POST /api/orders` 创建订单的 `paymentMethod` 为 `reward`；
+- 管理后台「收款设置 → 微信打赏码收款」上传收款码并启用后，`POST /api/orders` 创建订单的 `paymentMethod` 为 `reward`；
 - 订单 `baseAmountCents` 为套餐原价，`amountCents` 为实际应付金额（原价 + `minOffsetCents` ~ `maxOffsetCents` 的随机分尾数），并在当前待支付/近 24 小时订单中保持唯一；
 - 同一用户重复点击相同套餐/时长会复用同一个待支付订单及金额（`reused=true`）；
 - 订单列表页可点击「打开付款码」重新打开弹窗；页面轮询订单状态，到账后自动提示成功并刷新订阅。

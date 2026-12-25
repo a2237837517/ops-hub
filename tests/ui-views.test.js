@@ -126,3 +126,21 @@ test('账号中心支持微信打赏码收款弹窗与 wechat_payment 回调', (
   assert.ok(service.includes('x-helper-signature'));
   assert.ok(reward.includes('verifyRewardCallbackSignature'));
 });
+
+test('管理后台把收款设置拆成独立页面，不放在系统设置里', () => {
+  const accounts = fs.readFileSync(path.join(ROOT, 'modules', 'accounts', 'frontend', 'app.js'), 'utf8');
+  assert.match(accounts, /navButton\('admin-payments', '收款设置'\)/);
+  assert.match(accounts, /case 'admin-payments': return renderAdminPayments\(\)/);
+  assert.match(accounts, /id="payments-form"/);
+  const payStart = accounts.indexOf('function renderAdminPayments()');
+  const settingsStart = accounts.indexOf('function renderAdminSettings()');
+  const auditStart = accounts.indexOf('function renderAdminAudit()');
+  assert.ok(payStart >= 0 && settingsStart > payStart && auditStart > settingsStart);
+  const pay = accounts.slice(payStart, settingsStart);
+  const settings = accounts.slice(settingsStart, auditStart);
+  assert.match(pay, /微信打赏码收款/);
+  assert.match(pay, /微信支付/);
+  assert.match(pay, /reward-qr-file/);
+  assert.doesNotMatch(settings, /微信打赏码收款|wxAppId|reward-qr-file/);
+  assert.match(accounts, /if \(form\.id === 'payments-form'\)/);
+});

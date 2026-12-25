@@ -184,7 +184,7 @@ POST /api/orders
 
 ### 6.3.1 微信打赏码收款设计
 
-- 管理员在「系统设置 → 微信打赏码收款」上传收款码图片（≤1MB data URL 存 `accounts.json` 的 `settings.rewardPay.qrImage`，公开取图走 `GET /api/payments/reward/qr`）并启用；
+- 管理员在「收款设置 → 微信打赏码收款」上传收款码图片（≤1MB data URL 存 `accounts.json` 的 `settings.rewardPay.qrImage`，公开取图走 `GET /api/payments/reward/qr`）并启用；
 - 启用后优先于微信官方支付：`createOrder` 以套餐原价 `baseAmountCents` 为基准，从 `minOffsetCents..maxOffsetCents` 随机挑选未与待支付/近 24 小时 reward 订单重复的分值，生成带独特小数尾数的 `amountCents`；同一用户重复点击相同套餐复用同一待支付订单及金额；
 - 前端弹窗展示收款码、应付精确金额、原价/随机尾数拆解和注意事项，并轮询 `/api/orders/:id`；到账后自动提示成功并刷新订阅，超时/失败提示核对金额和订单号；
 - `wechat_payment` 插件回调到 `POST /api/payments/reward/notify`：用 `X-Helper-Signature` 对**原始请求体**做 HMAC-SHA256 验签（密钥为 `rewardPay.callbackSecret`），`payment.test` 仅返回测试成功；`payment.received` 用 `amount_cents`/`amount` 精确匹配 `amountCents` 唯一的待支付 reward 订单，按 `id` 幂等开通，来源记录为 `reward`；未匹配返回 404 让插件重试/记失败。
@@ -329,7 +329,7 @@ location = /accounts/agent {
 
 - 静态 SPA，零构建依赖（`index.html` + `app.js` + `styles.css` + vendored `qrcode.js`），所有接口走相对 `./api/...`，适配任意反代子路径；
 - 导航（普通用户）：**概览**（客户端安装、我的能力、MCP 接口）、**我的客户端**（独立的客户端列表/详情、升级下发、远程命令、文件、任务记录；不跳转核心 Ops Hub 面板）、**订阅**（当前订阅、兑换码、套餐购买）、**我的订单**（订单列表 + 订阅与开通记录）；
-- 导航（管理员）：概览、订阅、我的订单、用户管理、订单管理、套餐管理、兑换码、系统设置、审计日志；
+- 导航（管理员）：概览、客户端、订阅、我的订单、用户管理、订单管理、套餐管理、兑换码、收款设置、系统设置、审计日志；
 - 登录失败不整页重绘，保留输入框和焦点并原位显示错误（`#login-error` 预留高度，避免跳动）；
 - 订阅页/订单页根据 `wechatPayConfigured` 显示不同提示：已配置显示扫码支付说明；未配置显示线下收款/等待管理员确认，管理员额外提供「去配置微信支付」快捷按钮；
 - MCP Key 创建后仅展示一次，提供复制客户端配置 JSON/复制 Key/撤销；订单页可「打开支付码」/「刷新状态」，微信二维码弹窗自动轮询查单；

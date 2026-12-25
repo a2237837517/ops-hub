@@ -272,7 +272,7 @@ async function refreshAdminData(tab) {
     state.durations = data.durations || state.durations;
   }
   if (tab === 'admin-codes') state.codes = (await api('admin/redemption-codes')).codes || [];
-  if (tab === 'admin-settings') state.adminSettings = (await api('admin/settings')).settings || {};
+  if (tab === 'admin-settings' || tab === 'admin-payments') state.adminSettings = (await api('admin/settings')).settings || {};
   if (tab === 'admin-audit') state.audit = (await api('admin/audit?limit=200')).audit || [];
 }
 
@@ -390,6 +390,7 @@ function renderNav() {
       ${admin ? navButton('admin-orders', '订单管理') : ''}
       ${admin ? navButton('admin-plans', '套餐管理') : ''}
       ${admin ? navButton('admin-codes', '兑换码') : ''}
+      ${admin ? navButton('admin-payments', '收款设置') : ''}
       ${admin ? navButton('admin-settings', '系统设置') : ''}
       ${admin ? navButton('admin-audit', '审计日志') : ''}
     </nav>
@@ -1090,8 +1091,8 @@ function renderSubscription() {
 
     <div class="card">
       <h3>套餐与订阅</h3>
-      <p class="card-sub">${state.authConfig.rewardPayConfigured ? '已启用微信打赏码收款：选择套餐后会弹窗显示专属付款金额（带随机小数尾数，用于自动匹配订单）和收款码，请按弹窗金额付款，到账后自动开通/顺延。' : (state.authConfig.wechatPayConfigured ? '已接入微信官方支付：选择套餐后弹出支付二维码，扫码支付成功后自动开通/顺延。' : (state.user?.role === 'admin' ? '当前未配置收款方式：下单后进入「订单管理」点「标记已支付」即可开通；在「系统设置 → 微信打赏码收款」上传收款码后会自动启用。' : '当前未配置在线收款：创建订单后请联系管理员确认收款并开通；也可以使用兑换码立即开通。'))}</p>
-      ${(!state.authConfig.rewardPayConfigured && !state.authConfig.wechatPayConfigured && state.user?.role === 'admin') ? '<div class="actions-row" style="margin-bottom:12px"><button class="btn small" data-tab="admin-settings">去配置收款方式</button></div>' : ''}
+      <p class="card-sub">${state.authConfig.rewardPayConfigured ? '已启用微信打赏码收款：选择套餐后会弹窗显示专属付款金额（带随机小数尾数，用于自动匹配订单）和收款码，请按弹窗金额付款，到账后自动开通/顺延。' : (state.authConfig.wechatPayConfigured ? '已接入微信官方支付：选择套餐后弹出支付二维码，扫码支付成功后自动开通/顺延。' : (state.user?.role === 'admin' ? '当前未配置收款方式：下单后进入「订单管理」点「标记已支付」即可开通；在「收款设置」上传收款码后会自动启用。' : '当前未配置在线收款：创建订单后请联系管理员确认收款并开通；也可以使用兑换码立即开通。'))}</p>
+      ${(!state.authConfig.rewardPayConfigured && !state.authConfig.wechatPayConfigured && state.user?.role === 'admin') ? '<div class="actions-row" style="margin-bottom:12px"><button class="btn small" data-tab="admin-payments">去配置收款方式</button></div>' : ''}
       <div class="form-row" style="margin-bottom:12px">
         <div class="field" style="flex:1;min-width:240px">
           <label>兑换码</label>
@@ -1391,58 +1392,17 @@ function renderAdminCodes() {
   `;
 }
 
-function renderAdminSettings() {
+function renderAdminPayments() {
   const s = state.adminSettings || {};
-  const reg = s.registration || {};
-  const email = s.email || {};
   const rp = s.rewardPay || {};
   const wx = s.wechatPay || {};
-  const mg = s.mcpGateway || {};
-  const mgDays = mg.keyTtlSec ? Number((Number(mg.keyTtlSec) / 86400).toFixed(2)) : 0;
   const notifyDefault = 'https://accounts.example.com/accounts/api/payments/wechat/notify';
   const rewardCallbackBase = `${API_BASE}payments/reward/notify`;
   const rewardCallbackUrl = rewardCallbackBase;
   const rewardQrPreview = `${API_BASE}payments/reward/qr?t=${Date.now()}`;
   return `
-    <div class="page-head"><div><h2>系统设置</h2><p>试用、注册邮件、微信收款码、微信支付和 MCP 网关配置；保存后立即生效。</p></div></div>
-    <form id="settings-form">
-      <div class="card">
-        <h3>基础设置</h3>
-        <div class="grid-2">
-          <div class="field"><label>新用户默认试用天数</label><input type="number" name="trialDays" min="0" max="3650" value="${esc(s.trialDays ?? 7)}" /></div>
-          <div class="field"><label>试用套餐</label><select name="trialPlanId">${state.plans.map((p) => `<option value="${esc(p.id)}" ${s.trialPlanId === p.id ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}</select></div>
-          <div class="field"><label>访问凭证有效期（秒）</label><input type="number" name="tokenTtlSec" min="30" value="${esc(s.tokenTtlSec ?? 3600)}" /></div>
-          <div class="field"><label>登录会话有效期（秒）</label><input type="number" name="sessionTtlSec" min="30" value="${esc(s.sessionTtlSec ?? 604800)}" /></div>
-          <div class="field"><label>安装注册凭证有效期（秒）</label><input type="number" name="enrollmentTtlSec" min="30" value="${esc(s.enrollmentTtlSec ?? 86400)}" /></div>
-        </div>
-      </div>
-
-      <div class="card">
-        <h3>注册与邮箱验证 <span class="badge ${reg.enabled ? 'green' : ''}">${reg.enabled ? '已开启' : '默认关闭'}</span> <span class="badge ${s.emailConfigured ? 'green' : 'yellow'}">${s.emailConfigured ? 'SMTP 已配置' : 'SMTP 未配置'}</span></h3>
-        <p class="card-sub">默认关闭注册；开启后用户在登录页通过邮箱验证码注册。保存后立即生效。</p>
-        <div class="form-row" style="margin-bottom:12px">
-          <label style="display:flex;align-items:center;gap:6px;font-size:13px"><input type="checkbox" name="regEnabled" ${reg.enabled ? 'checked' : ''} /> 允许新用户注册</label>
-        </div>
-        <div class="form-row" style="margin-bottom:14px">
-          <div class="field"><label>验证码有效期（秒）</label><input type="number" name="codeTtlSec" min="60" max="3600" value="${esc(reg.codeTtlSec ?? 600)}" /></div>
-          <div class="field"><label>重发冷却（秒）</label><input type="number" name="resendCooldownSec" min="10" max="3600" value="${esc(reg.resendCooldownSec ?? 60)}" /></div>
-          <div class="field"><label>每邮箱每小时上限</label><input type="number" name="maxCodesPerHour" min="1" max="100" value="${esc(reg.maxCodesPerHour ?? 5)}" /></div>
-        </div>
-        <div class="grid-2">
-          <div class="field"><label>SMTP 主机</label><input type="text" name="emailHost" value="${esc(email.host || '')}" placeholder="例如 smtp.qq.com" /></div>
-          <div class="field"><label>SMTP 端口</label><input type="number" name="emailPort" min="1" max="65535" value="${esc(email.port ?? 465)}" /></div>
-          <div class="field"><label>SMTP 用户名</label><input type="text" name="emailUser" value="${esc(email.user || '')}" placeholder="发件账号" /></div>
-          <div class="field"><label>SMTP 密码/授权码 ${email.hasPassword ? '（已配置）' : ''}</label><input type="password" name="emailPassword" value="" placeholder="${email.hasPassword ? '已配置，留空保持不变' : 'SMTP 密码或授权码'}" /></div>
-          <div class="field"><label>发件人邮箱</label><input type="email" name="emailFrom" value="${esc(email.from || '')}" placeholder="例如 noreply@example.com" /></div>
-          <div class="field"><label>发件人名称</label><input type="text" name="emailFromName" value="${esc(email.fromName || 'Ops Hub')}" /></div>
-        </div>
-        <div class="actions-row" style="margin-top:8px">
-          <label style="display:flex;align-items:center;gap:6px;font-size:13px"><input type="checkbox" name="emailSecure" ${email.secure !== false ? 'checked' : ''} /> 直连 SSL（如 465）</label>
-          <label style="display:flex;align-items:center;gap:6px;font-size:13px"><input type="checkbox" name="emailRequireTls" ${email.requireTls ? 'checked' : ''} /> 明文端口强制 STARTTLS（如 587）</label>
-          <button type="button" class="btn small" data-action="test-email">发送测试邮件</button>
-        </div>
-      </div>
-
+    <div class="page-head"><div><h2>收款设置</h2><p>配置微信打赏码收款和微信官方支付方式；保存后立即生效。</p></div><button class="btn" data-action="reload">刷新</button></div>
+    <form id="payments-form">
       <div class="card">
         <h3>微信打赏码收款 <span class="badge ${s.rewardPayConfigured ? 'green' : 'yellow'}">${s.rewardPayConfigured ? '已启用' : (rp.hasQrImage ? '已上传收款码 / 未启用' : '未配置')}</span></h3>
         <p class="card-sub">上传你的微信收款码。用户点击「订阅」时，系统会按套餐价格加上随机小数尾数生成专属应付金额，并在弹窗显示收款码；用户按该精确金额付款后，回调系统按金额自动匹配订单并开通/顺延。</p>
@@ -1513,6 +1473,59 @@ function renderAdminSettings() {
         </div>
       </div>
 
+      <div style="display:flex;justify-content:flex-end;gap:8px">
+        <button class="btn primary" type="submit">保存收款设置</button>
+      </div>
+    </form>
+  `;
+}
+
+function renderAdminSettings() {
+  const s = state.adminSettings || {};
+  const reg = s.registration || {};
+  const email = s.email || {};
+  const mg = s.mcpGateway || {};
+  const mgDays = mg.keyTtlSec ? Number((Number(mg.keyTtlSec) / 86400).toFixed(2)) : 0;
+  return `
+    <div class="page-head"><div><h2>系统设置</h2><p>试用、注册邮件与 MCP 网关配置；收款方式请到「收款设置」页面配置。</p></div></div>
+    <form id="settings-form">
+      <div class="card">
+        <h3>基础设置</h3>
+        <div class="grid-2">
+          <div class="field"><label>新用户默认试用天数</label><input type="number" name="trialDays" min="0" max="3650" value="${esc(s.trialDays ?? 7)}" /></div>
+          <div class="field"><label>试用套餐</label><select name="trialPlanId">${state.plans.map((p) => `<option value="${esc(p.id)}" ${s.trialPlanId === p.id ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}</select></div>
+          <div class="field"><label>访问凭证有效期（秒）</label><input type="number" name="tokenTtlSec" min="30" value="${esc(s.tokenTtlSec ?? 3600)}" /></div>
+          <div class="field"><label>登录会话有效期（秒）</label><input type="number" name="sessionTtlSec" min="30" value="${esc(s.sessionTtlSec ?? 604800)}" /></div>
+          <div class="field"><label>安装注册凭证有效期（秒）</label><input type="number" name="enrollmentTtlSec" min="30" value="${esc(s.enrollmentTtlSec ?? 86400)}" /></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>注册与邮箱验证 <span class="badge ${reg.enabled ? 'green' : ''}">${reg.enabled ? '已开启' : '默认关闭'}</span> <span class="badge ${s.emailConfigured ? 'green' : 'yellow'}">${s.emailConfigured ? 'SMTP 已配置' : 'SMTP 未配置'}</span></h3>
+        <p class="card-sub">默认关闭注册；开启后用户在登录页通过邮箱验证码注册。保存后立即生效。</p>
+        <div class="form-row" style="margin-bottom:12px">
+          <label style="display:flex;align-items:center;gap:6px;font-size:13px"><input type="checkbox" name="regEnabled" ${reg.enabled ? 'checked' : ''} /> 允许新用户注册</label>
+        </div>
+        <div class="form-row" style="margin-bottom:14px">
+          <div class="field"><label>验证码有效期（秒）</label><input type="number" name="codeTtlSec" min="60" max="3600" value="${esc(reg.codeTtlSec ?? 600)}" /></div>
+          <div class="field"><label>重发冷却（秒）</label><input type="number" name="resendCooldownSec" min="10" max="3600" value="${esc(reg.resendCooldownSec ?? 60)}" /></div>
+          <div class="field"><label>每邮箱每小时上限</label><input type="number" name="maxCodesPerHour" min="1" max="100" value="${esc(reg.maxCodesPerHour ?? 5)}" /></div>
+        </div>
+        <div class="grid-2">
+          <div class="field"><label>SMTP 主机</label><input type="text" name="emailHost" value="${esc(email.host || '')}" placeholder="例如 smtp.qq.com" /></div>
+          <div class="field"><label>SMTP 端口</label><input type="number" name="emailPort" min="1" max="65535" value="${esc(email.port ?? 465)}" /></div>
+          <div class="field"><label>SMTP 用户名</label><input type="text" name="emailUser" value="${esc(email.user || '')}" placeholder="发件账号" /></div>
+          <div class="field"><label>SMTP 密码/授权码 ${email.hasPassword ? '（已配置）' : ''}</label><input type="password" name="emailPassword" value="" placeholder="${email.hasPassword ? '已配置，留空保持不变' : 'SMTP 密码或授权码'}" /></div>
+          <div class="field"><label>发件人邮箱</label><input type="email" name="emailFrom" value="${esc(email.from || '')}" placeholder="例如 noreply@example.com" /></div>
+          <div class="field"><label>发件人名称</label><input type="text" name="emailFromName" value="${esc(email.fromName || 'Ops Hub')}" /></div>
+        </div>
+        <div class="actions-row" style="margin-top:8px">
+          <label style="display:flex;align-items:center;gap:6px;font-size:13px"><input type="checkbox" name="emailSecure" ${email.secure !== false ? 'checked' : ''} /> 直连 SSL（如 465）</label>
+          <label style="display:flex;align-items:center;gap:6px;font-size:13px"><input type="checkbox" name="emailRequireTls" ${email.requireTls ? 'checked' : ''} /> 明文端口强制 STARTTLS（如 587）</label>
+          <button type="button" class="btn small" data-action="test-email">发送测试邮件</button>
+        </div>
+      </div>
+
       <div class="card">
         <h3>MCP 网关（隐藏真实 MCP 域名）</h3>
         <p class="card-sub">用户只拿到账号中心的 MCP 地址和用户 Key；服务端按这里配置的真实域名/IP 转发，支持填 IP 直连 + 域名做 Host/SNI。</p>
@@ -1571,6 +1584,7 @@ function renderContent() {
     case 'admin-orders': return renderAdminOrders();
     case 'admin-plans': return renderAdminPlans();
     case 'admin-codes': return renderAdminCodes();
+    case 'admin-payments': return renderAdminPayments();
     case 'admin-settings': return renderAdminSettings();
     case 'admin-audit': return renderAdminAudit();
     default: return renderOverview();
@@ -2585,7 +2599,7 @@ $('#app').addEventListener('submit', async (event) => {
     }
     return;
   }
-  if (form.id === 'settings-form') {
+  if (form.id === 'payments-form') {
     event.preventDefault();
     const fd = new FormData(form);
     const checkbox = (name) => Boolean(form.querySelector(`[name="${name}"]`)?.checked);
@@ -2609,6 +2623,43 @@ $('#app').addEventListener('submit', async (event) => {
       }
     }
     const body = {
+      wechatPay: {
+        appId: fd.get('wxAppId') || '',
+        mchId: fd.get('wxMchId') || '',
+        apiV3Key: fd.get('wxApiV3Key') || '',
+        merchantSerialNo: fd.get('wxMerchantSerialNo') || '',
+        merchantPrivateKey: fd.get('wxMerchantPrivateKey') || '',
+        platformSerialNo: fd.get('wxPlatformSerialNo') || '',
+        platformPublicKey: fd.get('wxPlatformPublicKey') || '',
+        notifyUrl: fd.get('wxNotifyUrl') || '',
+        apiBase: fd.get('wxApiBase') || '',
+      },
+      rewardPay: {
+        enabled: checkbox('rewardEnabled'),
+        qrImage: rewardQrImage || undefined,
+        callbackSecret: fd.get('rewardCallbackSecret') || '',
+        instruction: fd.get('rewardInstruction') || '',
+        minOffsetCents: Number(fd.get('rewardMinOffsetCents') || 1),
+        maxOffsetCents: Number(fd.get('rewardMaxOffsetCents') || 99),
+      },
+    };
+    try {
+      await api('admin/settings', { method: 'PUT', body });
+      toast('收款设置已保存');
+      await refreshAdminData('admin-payments');
+      await loadAuthConfig();
+      await loadBase();
+      render();
+    } catch (error) {
+      toast(error.message, 'error');
+    }
+    return;
+  }
+  if (form.id === 'settings-form') {
+    event.preventDefault();
+    const fd = new FormData(form);
+    const checkbox = (name) => Boolean(form.querySelector(`[name="${name}"]`)?.checked);
+    const body = {
       trialDays: Number(fd.get('trialDays')),
       trialPlanId: fd.get('trialPlanId'),
       tokenTtlSec: Number(fd.get('tokenTtlSec')),
@@ -2629,25 +2680,6 @@ $('#app').addEventListener('submit', async (event) => {
         password: fd.get('emailPassword') || '',
         from: fd.get('emailFrom') || '',
         fromName: fd.get('emailFromName') || '',
-      },
-      wechatPay: {
-        appId: fd.get('wxAppId') || '',
-        mchId: fd.get('wxMchId') || '',
-        apiV3Key: fd.get('wxApiV3Key') || '',
-        merchantSerialNo: fd.get('wxMerchantSerialNo') || '',
-        merchantPrivateKey: fd.get('wxMerchantPrivateKey') || '',
-        platformSerialNo: fd.get('wxPlatformSerialNo') || '',
-        platformPublicKey: fd.get('wxPlatformPublicKey') || '',
-        notifyUrl: fd.get('wxNotifyUrl') || '',
-        apiBase: fd.get('wxApiBase') || '',
-      },
-      rewardPay: {
-        enabled: checkbox('rewardEnabled'),
-        qrImage: rewardQrImage || undefined,
-        callbackSecret: fd.get('rewardCallbackSecret') || '',
-        instruction: fd.get('rewardInstruction') || '',
-        minOffsetCents: Number(fd.get('rewardMinOffsetCents') || 1),
-        maxOffsetCents: Number(fd.get('rewardMaxOffsetCents') || 99),
       },
       mcpGateway: {
         enabled: checkbox('mgEnabled'),
