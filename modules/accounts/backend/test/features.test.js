@@ -1225,3 +1225,79 @@ test('user management supports email-style username update and login', async (t)
   const me = await call(base, '/api/me', { token: login.data.token });
   assert.equal(me.data.user.username, 'admin@example.com');
 });
+
+test('personalized agent package is generated on original site with current user config and direct original download URL', async (t) => {
+  const captured = [];
+  const mockCore = http.createServer((req, res) => {
+    let raw = '';
+    req.on('data', (chunk) => { raw += chunk; });
+    req.on('end', () => {
+      let body = {};
+      try { body = raw ? JSON.parse(raw) : {}; } catch { /* ignore */ }
+      captured.push({ url: req.url, method: req.method, auth: req.headers.authorization || '', host: req.headers.host || '', body });
+      if (req.url === '/ops/api/accounts/agent-package' && req.method === 'POST') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          success: true,
+          package: {
+            os: body.os,
+            arch: body.arch,
+            filename: 'ops-agent-windows-amd64-configured.zip',
+            size: 123456,
+            sha256: 'abc123',
+            downloadUrl: 'https://mcp.example.com/downloads/private/OriginalToken1234567890/ops-agent-windows-amd64-configured.zip',
+            expiresAt: '2026-12-26T00:00:00.000Z',
+            server: body.server,
+          },
+        }));
+        return;
+      }
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: false, message: 'not found' }));
+    });
+  });
+  await new Promise((resolve) => mockCore.listen(0, '127.0.0.1', resolve));
+  const corePort = mockCore.address().port;
+  t.after(() => new Promise((resolve) => mockCore.close(() => resolve())));
+
+  const started = await startApp(t, {
+    core: {
+      agentUrl: 'wss://mcp.example.com/agent',
+      opsUiUrl: `http://127.0.0.1:${corePort}/ops/`,
+      downloadsUrl: 'https://mcp.example.com/downloads/',
+      packageSourceDir: '',
+      publicBaseUrl: 'https://accounts.example.com/accounts/',
+      adminToken: 'core-admin-secret-test',
+      agentPackageUrl: '',
+    },
+  });
+  const { base } = started;
+  const adminToken = await loginAdmin(base);
+  const user = await createAndLoginUser(base, adminToken, 'originbuyer');
+  const res = await call(base, '/api/agent-package', {
+    method: 'POST',
+    token: user.token,
+    body: { os: 'windows', arch: 'amd64' },
+  });
+  assert.equal(res.status, 200, JSON.stringify(res.data));
+  const pkg = res.data.package;
+  assert.equal(pkg.source, 'original-site');
+  assert.equal(pkg.downloadUrl, 'https://mcp.example.com/downloads/private/OriginalToken1234567890/ops-agent-windows-amd64-configured.zip');
+  assert.equal(pkg.downloadPath, pkg.downloadUrl);
+  assert.equal(pkg.ownerId, user.user.id);
+  assert.equal(pkg.name, 'originbuyer');
+  assert.deepEqual(pkg.tags, ['user:originbuyer']);
+  assert.equal(captured.length, 1);
+  assert.equal(captured[0].url, '/ops/api/accounts/agent-package');
+  assert.equal(captured[0].auth, 'Bearer core-admin-secret-test');
+  assert.equal(captured[0].body.os, 'windows');
+  assert.equal(captured[0].body.arch, 'amd64');
+  assert.equal(captured[0].body.server, 'wss://accounts.example.com/accounts/agent');
+  assert.equal(captured[0].body.name, 'originbuyer');
+  assert.deepEqual(captured[0].body.tags, ['user:originbuyer']);
+  const claims = verifyCompactToken(captured[0].body.enrollmentToken, started.app.keys.publicKey);
+  assert.equal(claims.typ, 'enrollment');
+  assert.equal(claims.ownerId, user.user.id);
+  assert.equal(claims.sub, user.user.id);
+  assert.equal(claims.maxClients, 1);
+});

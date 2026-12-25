@@ -71,7 +71,7 @@ export function cleanupAgentPackages(config) {
  * Build a preconfigured Agent installer with config.json embedded.
  * Returns a time-limited private URL served by the Hub.
  */
-export async function createAgentPackage(config, { os, arch, name = '', tags = [] } = {}) {
+export async function createAgentPackage(config, { os, arch, name = '', tags = [], server = '', enrollmentToken = '', extraConfig = null } = {}) {
   const meta = sourcePackage(os, arch);
   const source = path.join(PACKAGE_ROOT, meta.file);
   if (!fs.existsSync(source)) {
@@ -101,8 +101,8 @@ export async function createAgentPackage(config, { os, arch, name = '', tags = [
     }
 
     const agentConfig = {
-      server: config.hub.publicUrl,
-      enrollmentToken: config.auth.enrollmentToken,
+      server: String(server || config.hub.publicUrl),
+      enrollmentToken: String(enrollmentToken || config.auth.enrollmentToken),
       agentToken: '',
       clientId: '',
       name: String(name || '').slice(0, 120),
@@ -119,6 +119,9 @@ export async function createAgentPackage(config, { os, arch, name = '', tags = [
       allowPublicTargets: true,
       disableRemoteUpgrade: false,
     };
+    if (extraConfig && typeof extraConfig === 'object' && !Array.isArray(extraConfig)) {
+      Object.assign(agentConfig, extraConfig);
+    }
     fs.writeFileSync(
       path.join(extractedRoot, 'config.json'),
       JSON.stringify(agentConfig, null, 2),
@@ -155,7 +158,7 @@ export async function createAgentPackage(config, { os, arch, name = '', tags = [
       sha256,
       downloadUrl: `${base}/downloads/private/${token}/${encodeURIComponent(filename)}`,
       expiresAt: new Date(Date.now() + MAX_AGE_MS).toISOString(),
-      server: config.hub.publicUrl,
+      server: agentConfig.server,
       note: '安装包内已写入 config.json（含 enrollmentToken），下载链接等同于接入凭据，请勿公开转发。',
     };
   } catch (error) {

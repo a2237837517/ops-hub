@@ -538,6 +538,81 @@ export function createAccountsServer({ config, logger = console }) {
     upstreamSocket.once('error', fail);
   }
 
+  async function createOriginalSiteAgentPackage({ user, issued, os, arch, agentUrl }) {
+    const adminToken = String(config.core?.adminToken || '').trim();
+    if (!adminToken) throw apiError(503, '核心代理未配置 adminToken', 'CORE_ADMIN_TOKEN_MISSING');
+    let endpoint;
+    try {
+      const configured = String(config.core?.agentPackageUrl || '').trim();
+      endpoint = new URL(configured || 'api/accounts/agent-package', config.core?.opsUiUrl || '');
+    } catch {
+      throw apiError(502, '核心安装包接口地址未配置', 'CORE_PACKAGE_ENDPOINT_INVALID');
+    }
+    const username = String(user.username || '').slice(0, 120);
+    const tags = [`user:${user.username}`];
+    const payload = JSON.stringify({
+      os,
+      arch,
+      server: agentUrl,
+      enrollmentToken: issued.token,
+      name: username,
+      tags,
+    });
+    const lib = endpoint.protocol === 'http:' ? http : https;
+    const response = await new Promise((resolve, reject) => {
+      const req = lib.request({
+        protocol: endpoint.protocol,
+        hostname: endpoint.hostname,
+        port: endpoint.port || (endpoint.protocol === 'http:' ? 80 : 443),
+        path: `${endpoint.pathname}${endpoint.search}`,
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Content-Length': Buffer.byteLength(payload),
+          Authorization: `Bearer ${adminToken}`,
+          Host: endpoint.host,
+        },
+        timeout: 90000,
+      }, (res) => {
+        let raw = '';
+        res.setEncoding('utf8');
+        res.on('data', (chunk) => {
+          raw += chunk;
+          if (raw.length > 4 * 1024 * 1024) res.destroy(new Error('核心响应过大'));
+        });
+        res.on('end', () => {
+          let data = {};
+          try { data = raw ? JSON.parse(raw) : {}; } catch { /* ignore */ }
+          resolve({ status: res.statusCode || 0, data, raw });
+        });
+      });
+      req.on('timeout', () => req.destroy(new Error('请求原站生成安装包超时')));
+      req.on('error', reject);
+      req.end(payload);
+    });
+    if (response.status < 200 || response.status >= 300 || !response.data?.success || !response.data?.package?.downloadUrl) {
+      const message = response.data?.message || `原站安装包接口返回 HTTP ${response.status}`;
+      throw apiError(502, `原站生成安装包失败: ${message}`, 'ORIGINAL_SITE_PACKAGE_FAILED');
+    }
+    const pkg = response.data.package;
+    return {
+      os: pkg.os || os,
+      arch: pkg.arch || arch,
+      filename: pkg.filename,
+      size: pkg.size,
+      sha256: pkg.sha256,
+      downloadPath: pkg.downloadUrl,
+      downloadUrl: pkg.downloadUrl,
+      expiresAt: pkg.expiresAt,
+      ownerId: user.id,
+      name: username,
+      tags,
+      server: agentUrl,
+      source: 'original-site',
+      note: '安装包已由原站临时生成并从原站私有地址直接下载；包内 config.json 已绑定当前账号。下载链接等同于接入凭据，请勿公开转发。',
+    };
+  }
+
   function mePayload(user, req) {
     const pub = publicUrls(req);
     return {
@@ -707,20 +782,30 @@ export function createAccountsServer({ config, logger = console }) {
     if (!auth) return { handled: true };
     const body = await readJson(req);
     const issued = service.issueEnrollmentToken(auth.user);
-    const pkg = await createUserAgentPackage(config, {
-      user: auth.user,
-      issued,
-      os: body.os,
-      arch: body.arch,
-      agentUrl: publicUrls(req).agentUrl,
-      logger,
-    });
+    const agentUrl = publicUrls(req).agentUrl;
+    const pkg = String(config.core?.adminToken || '').trim()
+      ? await createOriginalSiteAgentPackage({
+        user: auth.user,
+        issued,
+        os: body.os,
+        arch: body.arch,
+        agentUrl,
+      })
+      : await createUserAgentPackage(config, {
+        user: auth.user,
+        issued,
+        os: body.os,
+        arch: body.arch,
+        agentUrl,
+        logger,
+      });
     store.audit('agent_package.create', {
       userId: auth.user.id,
       os: pkg.os,
       arch: pkg.arch,
       filename: pkg.filename,
       sha256: pkg.sha256,
+      source: pkg.source || 'accounts',
     });
     return { success: true, package: pkg };
   });

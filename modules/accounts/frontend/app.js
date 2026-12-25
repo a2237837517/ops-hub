@@ -2334,7 +2334,7 @@ $('#app').addEventListener('click', async (event) => {
         body: { os: btn.dataset.os, arch: btn.dataset.arch },
       });
       const pkg = data.package;
-      const downloadUrl = new URL(pkg.downloadPath, location.href).href;
+      const downloadUrl = pkg.downloadUrl || new URL(pkg.downloadPath, location.href).href;
       const a = document.createElement('a');
       a.href = downloadUrl;
       a.download = pkg.filename;

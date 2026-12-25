@@ -75,6 +75,8 @@ const DEFAULTS = {
     agentUrl: 'wss://mcp.example.com/agent',
     opsUiUrl: 'https://mcp.example.com/ops/',
     downloadsUrl: 'https://mcp.example.com/downloads/',
+    adminToken: '',
+    agentPackageUrl: '',
     packageSourceDir: '',
     publicBaseUrl: '',
     publicAgentUrl: '',

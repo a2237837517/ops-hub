@@ -344,11 +344,13 @@
     "size": 3066912,
     "sha256": "……64位十六进制……",
     "downloadPath": "api/downloads/private/<随机token>/ops-agent-linux-amd64-configured.tar.gz",
+    "downloadUrl": "https://mcp.example.com/downloads/private/<随机token>/ops-agent-linux-amd64-configured.tar.gz",
+    "source": "original-site",
     "expiresAt": "2026-12-26T01:13:33.000Z",
     "ownerId": "usr_xxx",
     "name": "demo",
     "tags": ["user:demo"],
-    "note": "安装包内已写入 config.json（绑定当前账号），解压后直接运行安装脚本即可。下载链接等同于接入凭据，请勿公开转发。"
+    "note": "安装包已由原站临时生成并从原站私有地址直接下载；包内 config.json 已绑定当前账号。下载链接等同于接入凭据，请勿公开转发。"
   }
 }
 ```
@@ -374,7 +376,8 @@
 
 - 每次调用会生成一个 **新的** 一次性 `enrollment` token，因此每装一台机器需要重新下载一次；
 - 受当前权益 `agent.install` 和 `maxClients` 限制；
-- 安装包源文件在服务端缓存，不暴露下载源域名；源文件拉取失败返回 `502 PACKAGE_SOURCE_FETCH_FAILED`，打包失败 `500 PACKAGE_BUILD_FAILED`，平台不支持 `400 UNSUPPORTED_PACKAGE_TARGET`。
+- 配置 `core.adminToken` 后，账号中心调用核心原站 `POST /api/accounts/agent-package`（线上经 `/ops/api/accounts/agent-package`），由原站在临时目录写入当前账号配置并打包，返回原站 `downloadUrl`（`https://mcp.example.com/downloads/private/...`）供浏览器直接下载；不会把用户真实注册令牌/上游地址泄露到账号中心临时目录，其他接口仍统一走账号域名。未配置 `core.adminToken` 时回退本地缓存打包，`downloadPath` 为账号中心相对地址。
+- 安装包内 `server` 仍为账号中心 `wss://accounts.example.com/accounts/agent`，`enrollmentToken` 为绑定当前用户 `sub`/`ownerId` 的一次性 Ed25519 token；`name`/`tags` 为当前用户名与 `user:<用户名>`。源文件拉取失败返回 `502 PACKAGE_SOURCE_FETCH_FAILED`，原站打包失败 `502 ORIGINAL_SITE_PACKAGE_FAILED`，打包失败 `500 PACKAGE_BUILD_FAILED`，平台不支持 `400 UNSUPPORTED_PACKAGE_TARGET`。
 
 ### 3.5 `POST /api/enrollment-token`
 

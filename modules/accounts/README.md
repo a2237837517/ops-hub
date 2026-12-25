@@ -113,7 +113,8 @@ node index.js --config ../config.json
 - 订阅：付费自动开通/顺延；到期自动降级；管理员手动开通/延期；所有开通/变更来源（试用/管理员/订单/微信/兑换码/免费）统一写入订阅记录
 - 客户端：下载已写入绑定当前账号配置的专属安装包（Windows/Linux）；或使用一次性签名注册凭证，绑定 `ownerId`，受套餐 `maxClients` 限制；Agent WebSocket 走账号中心网关 `/accounts/agent`
 - 独立客户端页面：账号中心自带「我的客户端」页面（客户端列表/详情、升级、远程命令、文件、任务记录），普通用户只看到自己名下的客户端；**不跳转到核心 Ops Hub 面板**
-- 隐藏真实上游：客户侧 Agent 连接、MCP 网关、客户端控制台、下载全部走账号中心 `/accounts/...`；真实核心域名/IP 只在服务端配置和管理员设置中
+- 客户端安装包下载：配置 `core.adminToken` 后，下载时由核心原站临时生成（写入当前账号 server/token/name/tags）并返回原站 `https://mcp.example.com/downloads/private/...` 直链下载（规避第三方域名下载被 360 拦截）；包内 Agent 连接仍为账号中心 `wss://accounts.example.com/accounts/agent`。未配置时回退账号中心本地打包
+- 隐藏真实上游：客户侧 Agent 连接、MCP 网关、客户端控制台默认走账号中心 `/accounts/...`；真实核心域名/IP 只在服务端配置和管理员设置中（安装包下载链接按需使用原站临时直链）
 - MCP 接口：账号中心统一网关 `/accounts/mcp`，按用户生成可撤销 MCP Key，Key 跟随订阅到期并可设最长有效期；核心按用户能力过滤工具并只返回本人客户端/任务
 - 审计：登录、注册、用户/订单/套餐/设置/MCP Key/安装包/订阅操作写 `audit.jsonl`
 

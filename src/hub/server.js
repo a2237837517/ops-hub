@@ -19,7 +19,7 @@ import { appendChunk, cleanupStaleUploads, completeUpload, createUpload } from '
 import { Store } from '../store.js';
 import { createMcpRouter } from '../mcp/server.js';
 import { JOB_STATUS } from '../protocol.js';
-import { cleanupAgentPackages, privatePackageFile } from './agent-package.js';
+import { cleanupAgentPackages, createAgentPackage, privatePackageFile } from './agent-package.js';
 import { PROJECT_ROOT } from '../config/index.js';
 import { Logger, randomId, nowIso, clamp, randomToken } from '../utils.js';
 
@@ -427,6 +427,45 @@ export async function startHub(config) {
     }
     res.json({ success: true, ...manifest });
   });
+
+  // 账号中心调用：用当前账号的服务器地址/签名注册令牌/标签在核心原站生成临时安装包，
+  // 返回原站 downloads/private 下载地址（解决第三方域名下载被安全软件拦截的问题）。
+  app.post('/api/accounts/agent-package', asyncHandler(async (req, res) => {
+    const body = req.body || {};
+    const os = String(body.os || '').trim().toLowerCase();
+    const arch = String(body.arch || '').trim().toLowerCase();
+    if (!os || !arch) {
+      return res.status(400).json({ success: false, message: 'os and arch are required' });
+    }
+    if (body.server !== undefined && String(body.server).trim() && !/^wss?:\/\//i.test(String(body.server).trim())) {
+      return res.status(400).json({ success: false, message: 'server must be a ws:// or wss:// URL' });
+    }
+    if (body.enrollmentToken !== undefined && !String(body.enrollmentToken).trim()) {
+      return res.status(400).json({ success: false, message: 'enrollmentToken is empty' });
+    }
+    try {
+      const pkg = await createAgentPackage(config, {
+        os,
+        arch,
+        name: body.name || '',
+        tags: Array.isArray(body.tags) ? body.tags : [],
+        server: body.server || '',
+        enrollmentToken: body.enrollmentToken || '',
+        extraConfig: body.extraConfig && typeof body.extraConfig === 'object' && !Array.isArray(body.extraConfig) ? body.extraConfig : null,
+      });
+      store.audit('agent.package.accounts', {
+        os: pkg.os,
+        arch: pkg.arch,
+        filename: pkg.filename,
+        sha256: pkg.sha256,
+        name: String(body.name || '').slice(0, 120),
+        tags: Array.isArray(body.tags) ? body.tags.map(String).slice(0, 30) : [],
+      });
+      res.json({ success: true, package: pkg });
+    } catch (error) {
+      res.status(400).json({ success: false, message: error.message || '生成安装包失败' });
+    }
+  }));
 
   app.post('/api/clients/:id/upgrade', (req, res) => {
     const result = requestUpgrade({
