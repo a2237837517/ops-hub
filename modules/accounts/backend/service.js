@@ -327,10 +327,10 @@ export class AccountsService {
   }
 
   createUser(admin, input = {}) {
-    const username = validateUsername(input.username);
-    if (this.findUserByUsername(username)) throw apiError(409, '用户名已存在');
     const email = input.email ? validateEmail(input.email) : '';
     if (email && this.findUserByEmail(email)) throw apiError(409, '邮箱已被使用');
+    const username = validateUsername(String(input.username || '').trim() || email);
+    if (this.findUserByUsername(username)) throw apiError(409, '用户名已存在');
     const role = input.role === 'admin' ? 'admin' : 'user';
     let password = String(input.password || '');
     if (!password) {
@@ -484,11 +484,15 @@ export class AccountsService {
   registerUser(input = {}) {
     const reg = this.state.settings.registration || {};
     if (!reg.enabled) throw apiError(403, '注册功能未开启', 'REGISTRATION_DISABLED');
-    const username = validateUsername(input.username);
-    if (this.findUserByUsername(username)) throw apiError(409, '用户名已存在');
     const email = validateEmail(input.email);
     if (this.findUserByEmail(email)) throw apiError(409, '该邮箱已注册');
+    // 自助注册统一使用邮箱作为用户名，不再单独设置用户名。
+    const username = validateUsername(email);
+    if (this.findUserByUsername(username)) throw apiError(409, '该邮箱已注册');
     validatePassword(input.password);
+    if (input.confirmPassword !== undefined && String(input.confirmPassword) !== String(input.password || '')) {
+      throw apiError(400, '两次输入的密码不一致', 'PASSWORD_MISMATCH');
+    }
     this.verifyRegisterCode(email, input.code);
     const created = this.createUser(null, {
       username,

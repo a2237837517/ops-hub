@@ -317,19 +317,9 @@ function renderLogin() {
   const mode = regEnabled ? state.authMode : 'login';
   const registerForm = `
     <form id="register-form">
-      <div class="grid-2">
-        <div class="field">
-          <label>用户名</label>
-          <input type="text" name="username" autocomplete="username" placeholder="3-32 位字母数字._-" required />
-        </div>
-        <div class="field">
-          <label>显示名（可选）</label>
-          <input type="text" name="displayName" placeholder="默认同用户名" />
-        </div>
-      </div>
       <div class="field">
-        <label>邮箱</label>
-        <input type="email" name="email" id="register-email" autocomplete="email" required />
+        <label>邮箱（同时作为登录用户名）</label>
+        <input type="email" name="email" id="register-email" autocomplete="email" placeholder="name@example.com" required />
       </div>
       ${!state.authConfig.emailConfigured ? '<div class="msg error" style="margin-bottom:12px">管理员尚未配置邮件 SMTP，验证码暂时无法发送。</div>' : ''}
       <div class="field">
@@ -339,9 +329,15 @@ function renderLogin() {
           <button type="button" class="btn" data-action="send-code">发送验证码</button>
         </div>
       </div>
-      <div class="field">
-        <label>密码（至少 8 位）</label>
-        <input type="password" name="password" autocomplete="new-password" required />
+      <div class="grid-2">
+        <div class="field">
+          <label>密码（至少 8 位）</label>
+          <input type="password" name="password" autocomplete="new-password" minlength="8" required />
+        </div>
+        <div class="field">
+          <label>重复密码</label>
+          <input type="password" name="confirmPassword" autocomplete="new-password" minlength="8" required />
+        </div>
       </div>
       <button class="btn primary" type="submit" style="width:100%;justify-content:center">注册并登录</button>
     </form>
@@ -380,7 +376,7 @@ function renderLogin() {
         ` : ''}
         ${mode === 'register' ? registerForm : loginForm}
         <p class="muted small" style="margin:14px 0 0;line-height:1.6">
-          账号由管理员创建${regEnabled ? '，也可以使用邮箱验证码自助注册' : ''}。登录后可在「我的客户端」查看并管理自己的客户端。
+          账号由管理员创建${regEnabled ? '，也可以使用邮箱验证码自助注册（注册后邮箱即用户名）' : ''}。登录后可在「我的客户端」查看并管理自己的客户端。
         </p>
       </div>
     </div>
@@ -894,7 +890,7 @@ function renderAdminUsers() {
     <div class="card">
       <h3>创建用户</h3>
       <form id="create-user-form" class="form-row">
-        <div class="field"><label>用户名</label><input type="text" name="username" placeholder="字母数字._- 或邮箱地址" required /></div>
+        <div class="field"><label>用户名（留空默认同邮箱）</label><input type="text" name="username" placeholder="留空默认同邮箱" /></div>
         <div class="field"><label>显示名</label><input type="text" name="displayName" placeholder="可选" /></div>
         <div class="field"><label>邮箱</label><input type="email" name="email" placeholder="可选" /></div>
         <div class="field"><label>角色</label><select name="role"><option value="user">普通用户</option><option value="admin">管理员</option></select></div>
@@ -2116,15 +2112,20 @@ $('#app').addEventListener('submit', async (event) => {
   if (form.id === 'register-form') {
     event.preventDefault();
     const fd = new FormData(form);
+    const password = String(fd.get('password') || '');
+    const confirmPassword = String(fd.get('confirmPassword') || '');
+    if (password !== confirmPassword) {
+      toast('两次输入的密码不一致', 'error');
+      return;
+    }
     try {
       const data = await api('auth/register', {
         method: 'POST',
         body: {
-          username: fd.get('username'),
-          displayName: fd.get('displayName'),
           email: fd.get('email'),
           code: fd.get('code'),
-          password: fd.get('password'),
+          password,
+          confirmPassword,
         },
       });
       state.user = data.user;

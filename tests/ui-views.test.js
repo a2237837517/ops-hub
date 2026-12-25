@@ -110,6 +110,26 @@ test('账号中心提供独立的我的客户端页面，不跳转核心 Ops Hub
   assert.ok(!/proxyCoreHttp\(req, res, url, '\/ops'/.test(server));
 });
 
+test('账号中心邮箱注册直接使用邮箱作为用户名，只需验证码和密码确认', () => {
+  const accounts = fs.readFileSync(path.join(ROOT, 'modules', 'accounts', 'frontend', 'app.js'), 'utf8');
+  const start = accounts.indexOf('const registerForm = `');
+  const end = accounts.indexOf('const loginForm = `', start);
+  assert.ok(start > 0 && end > start);
+  const registerForm = accounts.slice(start, end);
+  assert.match(registerForm, /name="email" id="register-email"/);
+  assert.match(registerForm, /name="code"/);
+  assert.match(registerForm, /name="password"/);
+  assert.match(registerForm, /name="confirmPassword"/);
+  assert.doesNotMatch(registerForm, /name="username"/);
+  assert.doesNotMatch(registerForm, /name="displayName"/);
+  assert.match(registerForm, /同时作为登录用户名/);
+  assert.match(accounts, /两次输入的密码不一致/);
+  assert.match(accounts, /body: \{\s*email: fd\.get\('email'\),\s*code: fd\.get\('code'\),\s*password,\s*confirmPassword,/);
+  const service = fs.readFileSync(path.join(ROOT, 'modules', 'accounts', 'backend', 'service.js'), 'utf8');
+  assert.match(service, /PASSWORD_MISMATCH/);
+  assert.match(service, /const username = validateUsername\(email\)/);
+});
+
 test('账号中心我的客户端页面只展示在线与使用记录，文件和远程命令仅保留接口', () => {
   const accounts = fs.readFileSync(path.join(ROOT, 'modules', 'accounts', 'frontend', 'app.js'), 'utf8');
   assert.match(accounts, /使用记录/);

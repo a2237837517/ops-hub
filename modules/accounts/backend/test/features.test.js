@@ -189,7 +189,7 @@ test('registration defaults off; enable + email code registration works', async 
   assert.equal(authCfg.data.registrationEnabled, false);
   let res = await call(base, '/api/auth/send-register-code', { method: 'POST', body: { email: 'new@test.local' } });
   assert.equal(res.status, 403);
-  res = await call(base, '/api/auth/register', { method: 'POST', body: { username: 'newuser', email: 'new@test.local', code: '123456', password: 'NewPass123!' } });
+  res = await call(base, '/api/auth/register', { method: 'POST', body: { email: 'new@test.local', code: '123456', password: 'NewPass123!', confirmPassword: 'NewPass123!' } });
   assert.equal(res.status, 403);
 
   const saved = await call(base, '/api/admin/settings', {
@@ -227,25 +227,34 @@ test('registration defaults off; enable + email code registration works', async 
   // wrong code rejected
   res = await call(base, '/api/auth/register', {
     method: 'POST',
-    body: { username: 'newuser', email: 'new@test.local', code: code === '000000' ? '111111' : '000000', password: 'NewPass123!' },
+    body: { email: 'new@test.local', code: code === '000000' ? '111111' : '000000', password: 'NewPass123!', confirmPassword: 'NewPass123!' },
   });
   assert.equal(res.status, 400);
 
+  // password confirmation mismatch rejected before consuming the code
   res = await call(base, '/api/auth/register', {
     method: 'POST',
-    body: { username: 'newuser', email: 'new@test.local', code, password: 'NewPass123!', displayName: 'New User' },
+    body: { email: 'new@test.local', code, password: 'NewPass123!', confirmPassword: 'OtherPass123!' },
+  });
+  assert.equal(res.status, 400);
+  assert.match(res.data.message, /两次输入的密码不一致/);
+
+  res = await call(base, '/api/auth/register', {
+    method: 'POST',
+    body: { email: 'new@test.local', code, password: 'NewPass123!', confirmPassword: 'NewPass123!' },
   });
   assert.equal(res.status, 200);
   assert.ok(res.data.token);
-  assert.equal(res.data.user.username, 'newuser');
+  assert.equal(res.data.user.username, 'new@test.local');
   assert.equal(res.data.user.email, 'new@test.local');
+  assert.equal(res.data.user.displayName, 'new@test.local');
   assert.equal(res.data.entitlement.kind, 'trial');
   assert.ok(res.data.entitlement.capabilities.includes('mcp.invoke'));
 
   // login with email works
   const login = await call(base, '/api/auth/login', { method: 'POST', body: { username: 'new@test.local', password: 'NewPass123!' } });
   assert.equal(login.status, 200);
-  assert.equal(login.data.user.username, 'newuser');
+  assert.equal(login.data.user.username, 'new@test.local');
 
   // duplicate email cannot request code again
   res = await call(base, '/api/auth/send-register-code', { method: 'POST', body: { email: 'new@test.local' } });

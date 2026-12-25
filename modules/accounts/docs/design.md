@@ -144,7 +144,7 @@ Ops Hub 原本是单管理员工具的模型：核心使用 `adminToken` / `mcpT
 
 - 默认 `registration.enabled=false`，未配置 SMTP 时 `emailConfigured=false`，登录页不显示注册页签；
 - 管理员配置 SMTP（`host` + `from` 即视为已配置）并开启注册后，登录页出现注册/登录切换；
-- 流程：`POST /api/auth/send-register-code` 生成 6 位数字验证码 → SMTP 发送（有效期默认 600 秒）→ `POST /api/auth/register` 校验用户名/邮箱唯一、密码强度、验证码 → 调用 `createUser` 创建普通用户并自动进入试用，随后签发会话并写入 `trial` 订阅记录；
+- 流程：`POST /api/auth/send-register-code` 生成 6 位数字验证码 → SMTP 发送（有效期默认 600 秒）→ `POST /api/auth/register` 校验邮箱唯一、两次密码一致、密码强度、验证码 → 用户名自动取邮箱（小写），调用 `createUser` 创建普通用户并自动进入试用，随后签发会话并写入 `trial` 订阅记录；
 - 防刷：同邮箱重发冷却（默认 60 秒）、每小时上限（默认 5 次）、验证码错误尝试达到 6 次后需要重新获取；验证码只存哈希；
 - 发信失败返回 `502 EMAIL_SEND_FAILED` 并清除本次验证码；
 - 邮箱登录与注册用户邮箱唯一约束一致。

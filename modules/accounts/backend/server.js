@@ -723,11 +723,10 @@ export function createAccountsServer({ config, logger = console }) {
   route('POST', /^\/api\/auth\/register$/, async (req, res) => {
     const body = await readJson(req);
     const user = service.registerUser({
-      username: body.username,
       email: body.email,
       password: body.password,
+      confirmPassword: body.confirmPassword,
       code: body.code,
-      displayName: body.displayName,
     });
     const ip = requestIp(req);
     const session = service.createSession(user, { ip, ua: req.headers['user-agent'] });

@@ -214,17 +214,16 @@
 
 ```json
 {
-  "username": "newuser",
   "email": "new@example.com",
   "code": "123456",
   "password": "NewPass123!",
-  "displayName": "New User"
+  "confirmPassword": "NewPass123!"
 }
 ```
 
-响应与登录一致（含 `token`、`user`、`entitlement`），并自动创建试用订阅记录。
+响应与登录一致（含 `token`、`user`、`entitlement`），并自动创建试用订阅记录。用户名自动等于邮箱（小写），显示名默认同邮箱；不再单独接收用户名或显示名。
 
-错误：注册关闭 `403`、验证码错误/过期 `400`、用户名/邮箱重复 `409`、密码少于 8 位 `400`。
+错误：注册关闭 `403`、验证码错误/过期 `400`、两次密码不一致 `400 PASSWORD_MISMATCH`、邮箱重复 `409`、密码少于 8 位 `400`。
 
 ### 2.9 `POST /api/auth/logout`
 
@@ -591,7 +590,7 @@
 | 方法 | 路径 | 请求体 | 响应/说明 |
 |---|---|---|---|
 | GET | `/api/admin/users` | - | `{ success, users: [PublicUser] }` |
-| POST | `/api/admin/users` | `{ username, password?, displayName?, email?, role?: "admin"\|"user", trialDays? }` | `{ success, user, initialPassword }`；`password` 为空时自动生成 14 位初始密码并返回 `initialPassword`；新用户默认带套餐试用 |
+| POST | `/api/admin/users` | `{ username?, password?, displayName?, email?, role?: "admin"\|"user", trialDays? }` | `{ success, user, initialPassword }`；`username` 留空时默认等于 `email`；`password` 为空时自动生成 14 位初始密码并返回 `initialPassword`；新用户默认带套餐试用 |
 | PATCH | `/api/admin/users/:id` | `{ displayName?, email?, role?, status? }` | `{ success, user }`；`status` 为 `active`/`disabled`；禁用会清空会话；不能取消/禁用自己 |
 | POST | `/api/admin/users/:id/reset-password` | `{ password? }` | `{ success, user, initialPassword }`；留空自动生成；会清空该用户会话；密码至少 8 位 |
 | POST | `/api/admin/users/:id/grant` | `{ planId, days, note? }` | `{ success, user }`；管理员手动开通/延期，写来源 `admin` 的订阅记录与审计日志；`days` 1–3650 |
